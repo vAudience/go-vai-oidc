@@ -594,6 +594,8 @@ skip := auth.SkipPathsWithPrefix("/deepr/auth")
   session cookie stays named by `CookieName`. Unset keeps the names unchanged. It is an RFC 6265 cookie-name token of at most 32 bytes;
   `New()` refuses anything else. `__Host-` is only valid at `Path=/`: a non-root `CookiePath` cannot use
   `CookieHostPrefix`, and a `FlowCookiePrefix` starting `__Host-` is refused there. Changing it signs out logins in flight.
+  Residual: a broker without `__Host-` (for example at a sub-path) can still be denied a login by cookie tossing from a sibling
+  path or subdomain (a planted duplicate makes the callback refuse); there is no state substitution, only denial.
 - **`CookieName` must differ per product.** One origin, many products: two products sharing a name
   (and a `CookiePath` of `/`) overwrite each other's session. Do not set a cookie `Domain`; the
   one-origin model depends on host-only cookies.

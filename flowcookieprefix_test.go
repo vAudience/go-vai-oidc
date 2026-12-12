@@ -3,10 +3,12 @@ package vaioidc
 import (
 	"context"
 	"encoding/base64"
+	"encoding/json"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"net/url"
 	"strings"
 	"testing"
 	"time"
@@ -62,7 +64,11 @@ func (j *browserJar) count(prefix string) int {
 
 func newPrefixAuth(t *testing.T, mutate func(*Config)) *Auth {
 	t.Helper()
-	kc := newSyncKeycloak(t)
+	return newPrefixAuthKC(t, newSyncKeycloak(t), mutate)
+}
+
+func newPrefixAuthKC(t *testing.T, kc *syncKeycloak, mutate func(*Config)) *Auth {
+	t.Helper()
 	cfg := Config{
 		KeycloakURL:        kc.srv.URL,
 		Realm:              testRealm,
@@ -350,4 +356,99 @@ func TestFlowCookiePrefix_HostPrefixNotDoubledAndNamesValid(t *testing.T) {
 			assert.Contains(t, (&http.Cookie{Name: name, Value: "v"}).String(), name+"=v")
 		}
 	}
+}
+
+// makeRoomForFlow counts a cookie as a flow only when the name continues with
+// EXACTLY 12 lower-case hex characters. Three valid flows plus one decoy leave
+// room for the new one unless the decoy is wrongly counted. Revert-check:
+// `len(s) != 12` -> `< 12`, `> 12` or `== 0`, or a hex check that is always
+// true, turns a row red.
+func TestMakeRoomForFlow_OnlyExactHexSuffixIsAFlow(t *testing.T) {
+	a := newPrefixAuth(t, func(c *Config) { c.FlowCookiePrefix = "defs_" })
+	stateName := a.cfg.flowCookieName(cookieOIDCState) + flowSuffixSep
+	rows := []struct {
+		name, suffix string
+		counted      bool
+	}{
+		{"12 hex is a flow", "0123456789ab", true},
+		{"13 hex", "0123456789abc", false},
+		{"11 hex", "0123456789a", false},
+		{"12 non-hex", "zzzzzzzzzzzz", false},
+		{"12 with one non-hex", "0123456789az", false},
+		{"12 upper-case hex", "0123456789AB", false},
+		{"empty", "", false},
+	}
+	for _, row := range rows {
+		t.Run(row.name, func(t *testing.T) {
+			r := httptest.NewRequest(http.MethodGet, testLoginPathForStepUp, nil)
+			for i := 0; i < maxConcurrentFlows-2; i++ {
+				r.AddCookie(&http.Cookie{Name: stateName + strings.Repeat(string(rune('a'+i)), 12), Value: "1~s"})
+			}
+			// started 0 (no start time): the oldest, so evicted first if counted.
+			r.AddCookie(&http.Cookie{Name: stateName + row.suffix, Value: "x"})
+			r.AddCookie(&http.Cookie{Name: stateName + "ffffffffffff", Value: "1~s"})
+			rec := httptest.NewRecorder()
+			a.makeRoomForFlow(rec, r)
+			cleared := 0
+			for _, c := range rec.Result().Cookies() {
+				if c.MaxAge < 0 {
+					cleared++
+				}
+			}
+			if row.counted {
+				// cap flows held (2 + decoy + 1 = 4 = cap): one must go.
+				assert.NotZero(t, cleared)
+			} else {
+				assert.Zero(t, cleared, "not a flow, must not be counted or evicted")
+			}
+		})
+	}
+}
+
+// End to end with FlowCookiePrefix and NO CookieHostPrefix: login then callback
+// signs in; broker A's callback given broker B's state and verifier cookies
+// fails and never reaches the token endpoint.
+func TestFlowCookiePrefix_LoginCallbackEndToEndAndCrossBroker(t *testing.T) {
+	kc := newSyncKeycloak(t)
+	tokenCalls := 0
+	kc.token = func(w http.ResponseWriter, r *http.Request) {
+		tokenCalls++
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": "a", "refresh_token": "r", "token_type": "Bearer", "expires_in": 300,
+			"id_token": kc.idTokenFor(t, syncTestSubA, syncTestSidOne),
+		})
+	}
+	brokerA := newPrefixAuthKC(t, kc, func(c *Config) { c.FlowCookiePrefix = "a_" })
+	brokerB := newPrefixAuthKC(t, kc, func(c *Config) { c.FlowCookiePrefix = "b_" })
+	require.False(t, brokerA.cfg.CookieHostPrefix)
+
+	login := func(a *Auth) (string, *cookieJar) {
+		jar := cookieJar{}
+		rec := httptest.NewRecorder()
+		a.handleLogin(rec, httptest.NewRequest(http.MethodGet, testLoginPathForStepUp, nil))
+		require.Equal(t, http.StatusFound, rec.Code)
+		jar.apply(rec)
+		return stateOf(t, rec), &jar
+	}
+	callback := func(a *Auth, state string, jar *cookieJar) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, testCallback+"?code=c&state="+url.QueryEscape(state), nil)
+		jar.attach(r)
+		rec := httptest.NewRecorder()
+		a.handleCallback(rec, r)
+		return rec
+	}
+
+	stateA, jarA := login(brokerA)
+	for n := range *jarA {
+		require.True(t, strings.HasPrefix(n, "a_"), n)
+	}
+	rec := callback(brokerA, stateA, jarA)
+	assert.NotNil(t, sessionCookieFrom(rec, syncTestCookie), "own login signs in")
+	require.Equal(t, 1, tokenCalls)
+
+	stateB, jarB := login(brokerB)
+	cross := callback(brokerA, stateB, jarB)
+	assert.Nil(t, sessionCookieFrom(cross, syncTestCookie), "A must not accept B's flow cookies")
+	assert.Equal(t, 1, tokenCalls, "the token endpoint is never reached")
 }
