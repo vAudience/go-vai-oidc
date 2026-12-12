@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## v0.41.0 — 2026-12-12
 
 **`Config.FlowCookiePrefix`: a name prefix for every flow cookie, so two brokers on one origin stop sharing them** (go-vai-oidc#40, from aigentverse#125). Additive.
 
