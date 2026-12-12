@@ -78,6 +78,19 @@ func flowSuffix(state string) string {
 	return flowSuffixSep + hex.EncodeToString(sum[:flowSuffixBytes])
 }
 
+// isFlowSuffixHex reports whether s is exactly the hex part flowSuffix emits.
+func isFlowSuffixHex(s string) bool {
+	if len(s) != 2*flowSuffixBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if !(s[i] >= '0' && s[i] <= '9' || s[i] >= 'a' && s[i] <= 'f') {
+			return false
+		}
+	}
+	return true
+}
+
 // flowCookie is the name the flow cookie base is written under for the flow
 // with suffix flow ("" = the fixed pre-v0.37.0 name).
 func (c *Config) flowCookie(base, flow string) string {
@@ -113,13 +126,17 @@ func (a *Auth) clearFlowCookies(w http.ResponseWriter, flow string) {
 // whose value carries no start time sorts as the oldest.
 func (a *Auth) makeRoomForFlow(w http.ResponseWriter, r *http.Request) {
 	prefix := a.cfg.flowCookieName(cookieOIDCState) + flowSuffixSep
+	// v0.41.0: a cookie is one of OUR flows only when what follows the prefix is
+	// exactly a flow suffix (12 hex). A bare HasPrefix would also match another
+	// broker's cookie whose name merely extends ours (prefix "" vs a prefix that
+	// begins "vai_oidc_state_"), and then evict it.
 	type pending struct {
 		flow    string
 		started int64
 	}
 	var flows []pending
 	for _, c := range r.Cookies() {
-		if strings.HasPrefix(c.Name, prefix) {
+		if strings.HasPrefix(c.Name, prefix) && isFlowSuffixHex(c.Name[len(prefix):]) {
 			started, _ := splitFlowStart(c.Value)
 			flows = append(flows, pending{c.Name[len(prefix)-len(flowSuffixSep):], started})
 		}
