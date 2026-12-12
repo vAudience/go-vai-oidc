@@ -1,5 +1,23 @@
 # Changelog
 
+## v0.41.0 — 2026-12-12
+
+**`Config.FlowCookiePrefix`: a name prefix for every flow cookie, so two brokers on one origin stop sharing them** (go-vai-oidc#40, from aigentverse#125). Additive.
+
+- New `Config.FlowCookiePrefix` (default `""`: every name is byte-for-byte what v0.40.0 wrote; a test asserts it). It is
+  prepended to EVERY flow cookie: the per-flow state, the PKCE verifier, the `max_age` marker, the session-sync marker and
+  the `kc_action` marker, plus their fixed pre-v0.37.0 fallback names, and it is what `makeRoomForFlow` counts and evicts by.
+  Order: `[__Host-]<FlowCookiePrefix>vai_oidc_state_<12 hex>`. The session cookie is unaffected (`CookieName`).
+- Validated at `New()` (`ErrInvalidConfig`): an RFC 6265 cookie-name token, at most 32 bytes. A prefix that begins
+  `__Host-` (any case) needs `InsecureCookie=false` and `CookiePath="/"`; `__Secure-` needs `InsecureCookie=false`, because
+  the browser would otherwise drop every flow cookie silently. With `CookieHostPrefix`, a prefix already starting `__Host-`
+  is not doubled. `CookieName` has no such validation today and is left as it was.
+- `__Host-` requires Path=/, so a broker on a non-root `CookiePath` (e.g. `/definitions`) cannot use `__Host-` or
+  `CookieHostPrefix`; give it a plain `FlowCookiePrefix` instead.
+- Fix: `makeRoomForFlow` counted any cookie whose name merely started with `<prefix>vai_oidc_state_`; it now counts only a name
+  that continues with exactly a 12-hex flow suffix, so another broker's longer-named cookie is never mistaken for a flow.
+- ⚠ Setting or changing it renames the flow cookies; a login in flight across that deploy ends at `LogoutRedirect`.
+
 ## v0.40.0 — 2026-11-24
 
 **Go 1.26 consumer floor: `go 1.26.0` + `toolchain go1.26.11`** (go-vai-oidc#33, stack-wide move vaik8s#2284).

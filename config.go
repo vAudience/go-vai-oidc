@@ -99,6 +99,42 @@ type Config struct {
 	CookiePath     string        // Session cookie path (default: "/")
 	InsecureCookie bool          // Set true to allow cookies over plain HTTP (default: false = HTTPS-only)
 
+	// Optional: flow-cookie name prefix (default "" = the existing names exactly).
+	//
+	// FlowCookiePrefix is prepended to the name of EVERY flow cookie this
+	// broker writes, reads, clears or counts: the per-flow state cookie, the
+	// PKCE verifier, the max_age marker, the session-sync marker and the
+	// kc_action marker (and the fixed pre-v0.37.0 fallback names of the same).
+	// It is applied before the `__Host-` prefix of CookieHostPrefix, so the
+	// result is `__Host-<FlowCookiePrefix>vai_oidc_state_<flow>`. The session
+	// cookie is NOT affected: it is named by CookieName.
+	//
+	// ⛔ SET IT WHEN TWO BROKERS SHARE AN ORIGIN. Cookies are scoped by host and
+	// path, not by broker: a broker mounted at Path=/definitions and another at
+	// Path=/ both have their flow cookies sent to /definitions/*, under the same
+	// names. Reads then depend on cookie order, duplicate refusal rejects the
+	// callback, and makeRoomForFlow of one broker counts (and evicts) the other's
+	// flows. A distinct prefix per broker makes the two name spaces disjoint
+	// (e.g. "defs_" gives defs_vai_oidc_state_<12 hex>).
+	//
+	// Rules: an RFC 6265 cookie-name token (letters, digits and !#$%&'*+-.^_`|~;
+	// no space, no separator, no control character), at most 32 bytes. New()
+	// refuses anything else with ErrInvalidConfig, so the prefix can never
+	// produce an invalid cookie name.
+	//
+	// ⚠️ `__Host-` and `__Secure-` (matched case-insensitively, as browsers do)
+	// are meaningful at the START of a prefix: a prefix beginning `__Host-` is
+	// refused unless InsecureCookie is false and CookiePath is "/", and
+	// `__Secure-` unless InsecureCookie is false — the browser would otherwise
+	// drop every flow cookie silently. A broker on a non-root CookiePath cannot
+	// use `__Host-` at all (use CookieHostPrefix only at Path=/); give it a plain
+	// FlowCookiePrefix instead. With CookieHostPrefix a FlowCookiePrefix that
+	// already begins `__Host-` is not prefixed twice.
+	//
+	// ⚠️ Setting or changing it renames the flow cookies: a login in flight across
+	// the deploy ends at LogoutRedirect (five minutes, oidcCookieMaxAge).
+	FlowCookiePrefix string
+
 	// Optional: `__Host-` cookie prefix (v0.32.0, default false = the
 	// pre-v0.32.0 cookie names exactly).
 	//
@@ -414,13 +450,72 @@ func (c *Config) secureCookie() bool {
 }
 
 // flowCookieName returns the name a flow cookie (state, PKCE verifier, sync
-// marker, max_age and kc_action markers) is written and read under: the base name, or the
-// `__Host-` prefixed name under CookieHostPrefix (v0.32.0).
+// marker, max_age and kc_action markers) is written and read under:
+// FlowCookiePrefix (v0.41.0) + the base name, behind the `__Host-` prefix under
+// CookieHostPrefix (v0.32.0). With neither set it is the base name unchanged.
 func (c *Config) flowCookieName(base string) string {
-	if c.CookieHostPrefix {
-		return cookieHostPrefix + base
+	name := c.FlowCookiePrefix + base
+	if c.CookieHostPrefix && !hasCookiePrefix(name, cookieHostPrefix) {
+		return cookieHostPrefix + name
 	}
-	return base
+	return name
+}
+
+// hasCookiePrefix reports whether name starts with a cookie-name prefix such as
+// `__Host-`; browsers match these case-insensitively.
+func hasCookiePrefix(name, prefix string) bool {
+	return len(name) >= len(prefix) && strings.EqualFold(name[:len(prefix)], prefix)
+}
+
+// maxFlowCookiePrefixLen bounds FlowCookiePrefix: four concurrent flows carry
+// five cookies each, and every name counts against the request-header budget.
+const maxFlowCookiePrefixLen = 32
+
+// cookieSecurePrefix is the RFC 6265bis `__Secure-` name prefix.
+const cookieSecurePrefix = "__Secure-"
+
+// isCookieNameToken reports whether s is a non-empty RFC 6265 cookie-name
+// token (RFC 7230 tchar): ASCII letters, digits and !#$%&'*+-.^_`|~.
+func isCookieNameToken(s string) bool {
+	if s == "" {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		ch := s[i]
+		switch {
+		case ch >= 'a' && ch <= 'z', ch >= 'A' && ch <= 'Z', ch >= '0' && ch <= '9':
+		case strings.IndexByte("!#$%&'*+-.^_`|~", ch) >= 0:
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// validateFlowCookiePrefix refuses a FlowCookiePrefix that would yield an
+// invalid cookie name or one a browser silently drops. Empty is valid.
+func (c *Config) validateFlowCookiePrefix() error {
+	p := c.FlowCookiePrefix
+	if p == "" {
+		return nil
+	}
+	if len(p) > maxFlowCookiePrefixLen {
+		return fmt.Errorf("FlowCookiePrefix is %d bytes, at most %d allowed: %w",
+			len(p), maxFlowCookiePrefixLen, ErrInvalidConfig)
+	}
+	if !isCookieNameToken(p) {
+		return fmt.Errorf("FlowCookiePrefix %q is not a valid cookie-name token (letters, digits and !#$%%&'*+-.^_`|~ only): %w",
+			p, ErrInvalidConfig)
+	}
+	if hasCookiePrefix(p, cookieHostPrefix) && (c.InsecureCookie || c.CookiePath != defaultCookiePath) {
+		return fmt.Errorf("FlowCookiePrefix %q starts with %s, which browsers accept only on a Secure, Path=/ cookie (InsecureCookie=%t, CookiePath=%q): use a plain prefix: %w",
+			p, cookieHostPrefix, c.InsecureCookie, c.CookiePath, ErrInvalidConfig)
+	}
+	if hasCookiePrefix(p, cookieSecurePrefix) && c.InsecureCookie {
+		return fmt.Errorf("FlowCookiePrefix %q starts with %s, which browsers accept only on a Secure cookie, but InsecureCookie is true: %w",
+			p, cookieSecurePrefix, ErrInvalidConfig)
+	}
+	return nil
 }
 
 // discoveryURL returns the OIDC issuer/discovery URL: the explicit generic
@@ -597,6 +692,12 @@ func (c *Config) validate() ([]byte, error) {
 			slog.String(logKeyComponent, logComponent),
 			slog.String(logKeyCookieName, c.CookieName),
 		)
+	}
+
+	// Validate FlowCookiePrefix (v0.41.0): a bad prefix would produce an invalid
+	// or silently dropped cookie name on every login.
+	if err := c.validateFlowCookiePrefix(); err != nil {
+		return nil, err
 	}
 
 	// Warn on insecure config (http callback without InsecureCookie).

@@ -586,6 +586,16 @@ skip := auth.SkipPathsWithPrefix("/deepr/auth")
   both before the first deploy.
 - **`CookiePath` scopes the state and PKCE cookies too**, so it must be a prefix of the callback
   path, or the callback arrives without them and every login ends at `LogoutRedirect`.
+- **`FlowCookiePrefix` must differ per broker on one origin (v0.41.0).** The flow cookies (state, PKCE
+  verifier, `max_age`, sync and `kc_action` markers) are named `vai_oidc_state_<12 hex>` etc. for every broker, and a
+  browser sends a `Path=/` broker's cookies to `/definitions/*` too. Without a prefix the two brokers read each
+  other's cookies (duplicate refusal rejects the callback) and one's concurrent-flow cap evicts the other's flows. Set a
+  distinct `FlowCookiePrefix` (e.g. `"defs_"` gives `defs_vai_oidc_state_<12 hex>`); every flow cookie carries it, the
+  session cookie stays named by `CookieName`. Unset keeps the names unchanged. It is an RFC 6265 cookie-name token of at most 32 bytes;
+  `New()` refuses anything else. `__Host-` is only valid at `Path=/`: a non-root `CookiePath` cannot use
+  `CookieHostPrefix`, and a `FlowCookiePrefix` starting `__Host-` is refused there. Changing it signs out logins in flight.
+  Residual: a broker without `__Host-` (for example at a sub-path) can still be denied a login by cookie tossing from a sibling
+  path or subdomain (a planted duplicate makes the callback refuse); there is no state substitution, only denial.
 - **`CookieName` must differ per product.** One origin, many products: two products sharing a name
   (and a `CookiePath` of `/`) overwrite each other's session. Do not set a cookie `Domain`; the
   one-origin model depends on host-only cookies.
@@ -743,6 +753,8 @@ vaioidc.Config{
     SessionTTL           time.Duration // cookie lifetime (default 24h)
     CookieName           string        // (default "vai_session")
     CookiePath           string        // (default "/")
+    FlowCookiePrefix     string        // prefix on every flow cookie name (v0.41.0; default "" = unchanged).
+                                       // Distinct per broker on a shared origin. See "CookieName must differ per product".
     InsecureCookie       bool          // allow cookies over plain http:// (dev only; default false)
     CookieHostPrefix     bool          // __Host- prefix on every cookie (v0.32.0; default false).
                                        // ⛔ New() refuses it with InsecureCookie or CookiePath != "/".
