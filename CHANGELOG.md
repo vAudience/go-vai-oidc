@@ -1,5 +1,20 @@
 # Changelog
 
+## v0.41.1 — 2026-12-22
+
+**go-jose/v4 4.1.4 → 4.1.9: three security advisories fixed** (go-vai-oidc#42, found by the aigentverse team in
+aigentverse#668). Patch: no API change.
+
+- GO-2026-6810: denial of service when parsing JWKs with RSA keys.
+- GO-2026-6812: stack exhaustion on deeply nested JSON.
+- GO-2026-6813: panics in JSON parsing and CBC-HMAC processing.
+
+go-jose is indirect, through `coreos/go-oidc/v3`. A consumer resolves the highest version anything requires, so taking
+this release raises every consumer that has not already required 4.1.5 or later itself.
+- **Toolchain `go1.26.12`** (was 1.26.11): with go-jose fixed, `make vuln` was still red on three `net/http` advisories
+  reachable through `oidc.NewProvider` (GO-2026-7049, GO-2026-7051, GO-2026-7052), all fixed in 1.26.12, the toolchain
+  vaik8s already builds with. The `go` directive (consumer floor) stays 1.26.0.
+
 ## v0.41.0 — 2026-12-12
 
 **`Config.FlowCookiePrefix`: a name prefix for every flow cookie, so two brokers on one origin stop sharing them** (go-vai-oidc#40, from aigentverse#125). Additive.
