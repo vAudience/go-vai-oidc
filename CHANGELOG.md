@@ -26,9 +26,12 @@
   - The opt-out does not relax the parse.
 - `RequireStaff` / `StaffPolicy.Check` are unchanged. They always required `email_verified`, and the opt-out does
   not affect them.
-- **Upgrade:** an address that is not one bare addr-spec is now refused by the domain gate. A consumer whose realm does not put `email_verified` into the ID token now refuses every login once
-  it sets `RequireEmailDomain`. Map the claim, or set `AllowUnverifiedEmailDomain: true` deliberately. Consumers
-  that set both fields, or neither, see no change.
+- **Upgrade:**
+  - A consumer whose realm does not put `email_verified` into the ID token now refuses every login once it sets
+    `RequireEmailDomain`. Map the claim, or set `AllowUnverifiedEmailDomain: true` deliberately.
+  - With the domain gate set, an address that is not one bare addr-spec is now refused, also for a consumer that
+    already set `RequireEmailVerified`.
+  - A consumer without a domain gate sees no change.
 - Tests are in `email_domain_verified_test.go`, which goes end to end with the shipped default: signed ID token →
   callback → `RequireStaff`. Cases:
   - unverified in-domain, and the claim absent: the login is refused;
