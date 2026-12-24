@@ -1,5 +1,31 @@
 # Changelog
 
+## v0.42.0 — 2026-12-24
+
+**The app-switcher contract, v1** (go-vai-oidc#10). Additive: no behaviour, route, cookie or configuration change.
+
+- `docs/app-switcher-contract.md` defines the one document a product serves for a shared app switcher:
+  - identity;
+  - the active org and the memberships;
+  - the app rows, each with an `available`/`unavailable` state and a reason;
+  - the current app.
+
+  It also sets:
+  - the source of truth for each part: the ID token, the UserResolver's memberships, the deployment's catalogue,
+    entitlements;
+  - caching: `no-store`, a client holds it at most 60 s and refetches on an org switch or a `sub` change;
+  - tolerance rules;
+  - versioning: an integer `version`, and v1 grows only by addition.
+- New types in `shell.go`: `ShellContext`, `ShellIdentity`, `ShellOrg`, `ShellApp`, the `ShellApp*`/`ShellReason*`
+  constants and `ShellContractVersion`.
+  - `NewShellContext(user, apps, currentApp)` derives the identity and org halves from a session's `User`. It never
+    invents an org list from `OrgID`, never presents an org id as a name, and copies its inputs.
+  - `ShellOrg.OrgLabel` gives the name, then the slug, then the id.
+- Nothing serves or reads the document yet. Each product's backend serves it from its own session (the doc's §3).
+- Tests are in `shell_test.go`. They include `TestShellContractDocNamesEveryField`, which fails when a Go field or
+  value is missing from the contract document.
+- `obolresolver.ClientVersion` is `go-vai-oidc/0.42.0`.
+
 ## v0.41.1 — 2026-12-22
 
 **go-jose/v4 4.1.4 → 4.1.9: three security advisories fixed** (go-vai-oidc#42, found by the aigentverse team in
