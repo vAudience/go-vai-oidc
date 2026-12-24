@@ -339,9 +339,13 @@ type Config struct {
 	// Optional: Email domain gate.
 	//
 	// When set, the OIDC callback rejects logins whose `email` claim's
-	// domain (the part after `@`) does not match this value. Comparison
-	// is case-insensitive; the configured value is lowercased once at
-	// applyDefaults() so the runtime check is a plain string equality.
+	// domain does not match this value. Since v0.43.0 the claim is read
+	// with the staff predicate's strict parse: one bare RFC 5322
+	// addr-spec, parsed back to exactly the claim, so a second `@`, a
+	// display-name form, a quoted local part, a comment and a trailing
+	// dot are refused (`email_claim_missing_or_malformed`). The domain
+	// comparison is exact and case-insensitive; the configured value is
+	// lowercased once at applyDefaults().
 	//
 	// Validated at New(): non-empty values must contain no `@` and no
 	// whitespace. The realm-side flow is the primary IdP gate (e.g. a

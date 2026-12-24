@@ -59,11 +59,16 @@ back to a domain-only match is the named opt-out
 it is set, and refuses it without a domain gate or together with
 `RequireEmailVerified: true`.
 
-The domain gate compares the part after the last `@`, case-insensitively and
-exactly (a look-alike or a sub-domain does not match). Gate staff surfaces with
-`Auth.RequireStaff(vaioidc.VAIStaffPolicy())`. It requires `email_verified`, an
-exact match on a strictly parsed domain and a realm role together, and it ignores
-the opt-out.
+Since v0.43.0 the domain gate also reads the claim with the same strict parse as
+the staff predicate. The claim must be exactly one bare RFC 5322 addr-spec, and
+its domain must match exactly, ignoring case.
+- Refused as malformed: a second `@`, a display-name form, a quoted local part, a
+  comment, surrounding whitespace and a trailing dot.
+- Refused as a mismatch: a look-alike domain and a sub-domain.
+
+Gate staff surfaces with `Auth.RequireStaff(vaioidc.VAIStaffPolicy())`. It
+requires `email_verified`, that strict domain match and a realm role together, and
+it ignores the opt-out.
 
 Between v0.24.0 and v0.42.x the verified gate was opt-in. New() only warned when
 the domain gate was configured without it.

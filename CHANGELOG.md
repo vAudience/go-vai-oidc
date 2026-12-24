@@ -18,9 +18,15 @@
   - the opt-out is combined with `RequireEmailVerified: true`.
 - The v0.24.0 WARN ("domain gate without the verified gate") now fires only for the opt-out, because the plain
   domain gate can no longer be unverified.
+- **The domain gate reads the claim with the staff predicate's strict parse** (`net/mail`, a bare addr-spec parsed
+  back to exactly the claim, then an exact domain comparison that ignores case).
+  - Refused as malformed (`ErrEmailClaimMissing`, reason `email_claim_missing_or_malformed`): a second `@`, a
+    display-name form, a quoted local part, a comment, surrounding whitespace, an empty local part, a trailing dot.
+  - Refused as a mismatch: a look-alike domain and a sub-domain, as before.
+  - The opt-out does not relax the parse.
 - `RequireStaff` / `StaffPolicy.Check` are unchanged. They always required `email_verified`, and the opt-out does
   not affect them.
-- **Upgrade:** a consumer whose realm does not put `email_verified` into the ID token now refuses every login once
+- **Upgrade:** an address that is not one bare addr-spec is now refused by the domain gate. A consumer whose realm does not put `email_verified` into the ID token now refuses every login once
   it sets `RequireEmailDomain`. Map the claim, or set `AllowUnverifiedEmailDomain: true` deliberately. Consumers
   that set both fields, or neither, see no change.
 - Tests are in `email_domain_verified_test.go`, which goes end to end with the shipped default: signed ID token →
@@ -31,7 +37,9 @@
   - real staff: admitted;
   - the opt-out: the login succeeds, but the staff gate still refuses an unverified address.
 
-  Also tested: the config default table and both refusals. The `staff_test.go` cases now name the opt-out where they
+  Also tested: a second `@`, a display-name form and a trailing dot are refused end to end, even with the opt-out
+  (second `@`), plus the pure-function strict-parse table in `email_domain_test.go`. It replaces the test that pinned
+  an empty local part as admitted. And the config default table and both refusals. The `staff_test.go` cases now name the opt-out where they
   relied on the old default.
 
 ## v0.42.0 — 2026-12-24

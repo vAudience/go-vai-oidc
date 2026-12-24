@@ -30,8 +30,10 @@
 //
 // Email-domain gate (v0.7.0+): set Config.RequireEmailDomain to a
 // bare domain (e.g. "example.com") to reject logins whose id_token
-// email-claim domain does not match. Comparison is case-insensitive;
-// the gate runs before UserResolver. Empty value (the default)
+// email-claim domain does not match. Since v0.43.0 the claim must
+// parse strictly as one bare addr-spec (no second `@`, display name,
+// quoted local part, comment or trailing dot), and the domain must
+// match exactly (case-insensitive); the gate runs before UserResolver. Empty value (the default)
 // disables the check.
 //
 // Since v0.43.0 the domain gate also requires email_verified: setting

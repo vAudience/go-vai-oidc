@@ -72,6 +72,26 @@ func TestDomainGate_DefaultRequiresVerified_EndToEnd(t *testing.T) {
 			opt:         noConfigChange,
 			loginReason: logReasonEmailDomainMismatch,
 		},
+		"verified second @ with a staff role: login refused": {
+			claims:      claimsFor("a@b@"+StaffDomainVAudience, true, RealmRoleObolSystemAdmin),
+			opt:         noConfigChange,
+			loginReason: logReasonEmailDomainMissingClaim,
+		},
+		"verified display-name form with a staff role: login refused": {
+			claims:      claimsFor("Staff <"+inDomain+">", true, RealmRoleObolSystemAdmin),
+			opt:         noConfigChange,
+			loginReason: logReasonEmailDomainMissingClaim,
+		},
+		"verified trailing dot with a staff role: login refused": {
+			claims:      claimsFor(inDomain+".", true, RealmRoleObolSystemAdmin),
+			opt:         noConfigChange,
+			loginReason: logReasonEmailDomainMissingClaim,
+		},
+		"named opt-out, unverified second @: login still refused": {
+			claims:      claimsFor("a@b@"+StaffDomainVAudience, false, RealmRoleObolSystemAdmin),
+			opt:         withUnverifiedDomainOptOut,
+			loginReason: logReasonEmailDomainMissingClaim,
+		},
 		"real staff: login ok, staff gate admits": {
 			claims: claimsFor(inDomain, true, RealmRoleVAIBusinessManager), opt: noConfigChange,
 			gate: http.StatusTeapot,
