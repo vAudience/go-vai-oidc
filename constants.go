@@ -297,6 +297,11 @@ const (
 	logMsgResolverNoUser    = "OIDC callback: UserResolver returned nil user"
 	logReasonResolverFailed = "resolver_error"
 	logReasonResolverNoUser = "resolver_no_user"
+	// logReasonResolverFailsGate: the resolver's answer fails the configured
+	// identity gates (v0.43.0), e.g. it dropped EmailVerified.
+	logReasonResolverFailsGate = "resolver_answer_fails_identity_gate"
+	logMsgResolverFailsGate    = "OIDC callback: UserResolver answer fails the configured identity gate"
+	logKeyGate                 = "gate"
 	// logReasonLandingRedirect names the re-resolution arm that ends a session
 	// because the backend now sends this person to its funnel with no org.
 	logReasonLandingRedirect = "landing_redirect_without_org"
@@ -542,7 +547,14 @@ const (
 const (
 	logMsgEmailUnverifiedRejected = "OIDC callback: unverified email rejected"
 	logReasonEmailUnverified      = "email_not_verified"
-	logMsgDomainGateUnverified    = "RequireEmailDomain is set without RequireEmailVerified; a domain match on an unverified email is not an identity check (see SECURITY.md)"
+	logMsgDomainGateUnverified    = "RequireEmailDomain is set with AllowUnverifiedEmailDomain; a domain match on an unverified email is not an identity check (see SECURITY.md)"
+
+	errMsgAllowUnverifiedWithoutDomain = "AllowUnverifiedEmailDomain is set but RequireEmailDomain is empty; there is no domain gate to opt out of"
+	errMsgAllowUnverifiedWithVerified  = "AllowUnverifiedEmailDomain and RequireEmailVerified are both set; they contradict each other"
+	errMsgSessionFailsGate             = "session fails the configured identity gate"
+	logMsgVerifiedImplied              = "RequireEmailDomain is set, so RequireEmailVerified is enforced (the default since v0.43.0); set AllowUnverifiedEmailDomain to opt out"
+	logKeyOptOut                       = "opt_out"
+	optOutFieldName                    = "AllowUnverifiedEmailDomain"
 
 	logMsgStaffRefused       = "staff gate refused request"
 	logMsgStaffPolicyInvalid = "staff gate policy is invalid; refusing every request"

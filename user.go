@@ -344,5 +344,5 @@ func (a *Auth) currentSession(r *http.Request) (*sessionPayload, error) {
 		}
 		return nil, ErrNoSession
 	}
-	return readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+	return a.readSession(r)
 }

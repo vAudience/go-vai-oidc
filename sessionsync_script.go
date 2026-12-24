@@ -154,7 +154,7 @@ func jsStringLiteral(s string) string {
 func (a *Auth) handleSessionSyncBlocked(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(headerCacheControl, cacheControlNoStore)
 
-	if _, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName); err != nil {
+	if _, err := a.readSession(r); err != nil {
 		w.WriteHeader(http.StatusNoContent)
 		return
 	}

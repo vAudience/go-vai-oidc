@@ -227,26 +227,42 @@ func TestRequireStaff_InvalidPolicyIsClosedAndLoggedAtError(t *testing.T) {
 
 // --- end to end: signed ID token → callback → session → RequireStaff --------
 
-func newStaffKeycloakAuth(t *testing.T, kc *syncKeycloak, requireVerified bool, logs *bytes.Buffer) *Auth {
+// newStaffKeycloakAuth builds an Auth with the domain gate set and NOTHING else
+// about verification: since v0.43.0 the domain gate implies RequireEmailVerified,
+// so the zero value of the remaining fields is the shipped default. opts adjust
+// the Config before New() (for the explicit gate or the named opt-out).
+func newStaffKeycloakAuth(t *testing.T, kc *syncKeycloak, logs *bytes.Buffer, opts ...func(*Config)) *Auth {
 	t.Helper()
-	a, err := New(context.Background(), Config{
-		KeycloakURL:          kc.srv.URL,
-		Realm:                testRealm,
-		ClientID:             testClientID,
-		ClientSecret:         "irrelevant",
-		CallbackURL:          kc.srv.URL + testCallback,
-		SessionSecret:        base64.StdEncoding.EncodeToString(bytes32()),
-		CookieName:           syncTestCookie,
-		SessionTTL:           syncTestTTL,
-		LogoutRedirect:       staffTestLogout,
-		RequireEmailDomain:   StaffDomainVAudience,
-		RequireEmailVerified: requireVerified,
-		Logger:               slog.New(slog.NewJSONHandler(logs, nil)),
-		InsecureCookie:       true,
-	})
+	cfg := Config{
+		KeycloakURL:        kc.srv.URL,
+		Realm:              testRealm,
+		ClientID:           testClientID,
+		ClientSecret:       "irrelevant",
+		CallbackURL:        kc.srv.URL + testCallback,
+		SessionSecret:      base64.StdEncoding.EncodeToString(bytes32()),
+		CookieName:         syncTestCookie,
+		SessionTTL:         syncTestTTL,
+		LogoutRedirect:     staffTestLogout,
+		RequireEmailDomain: StaffDomainVAudience,
+		Logger:             slog.New(slog.NewJSONHandler(logs, nil)),
+		InsecureCookie:     true,
+	}
+	for _, opt := range opts {
+		opt(&cfg)
+	}
+	a, err := New(context.Background(), cfg)
 	require.NoError(t, err)
 	return a
 }
+
+// withRequireEmailVerified sets the verified gate explicitly.
+func withRequireEmailVerified(c *Config) { c.RequireEmailVerified = true }
+
+// withUnverifiedDomainOptOut names the v0.43.0 opt-out.
+func withUnverifiedDomainOptOut(c *Config) { c.AllowUnverifiedEmailDomain = true }
+
+// noConfigChange keeps the shipped default.
+func noConfigChange(*Config) {}
 
 // respondWithClaims makes the token endpoint answer the code exchange with an ID
 // token carrying the given extra claims.
@@ -293,19 +309,22 @@ func claims(verified any, roles ...any) map[string]any {
 
 func TestCallback_RequireEmailVerified(t *testing.T) {
 	for name, tc := range map[string]struct {
-		claims  map[string]any
-		require bool
-		admit   bool
+		claims map[string]any
+		opt    func(*Config)
+		admit  bool
 	}{
-		"unverified in-domain, gate on: refused":  {claims(false, RealmRoleObolSystemAdmin), true, false},
-		"claim absent, gate on: refused":          {claims(nil, RealmRoleObolSystemAdmin), true, false},
-		"verified in-domain, gate on: admitted":   {claims(true), true, true},
-		"unverified, gate off: admitted (compat)": {claims(false), false, true},
+		"unverified in-domain, gate on: refused":       {claims(false, RealmRoleObolSystemAdmin), withRequireEmailVerified, false},
+		"claim absent, gate on: refused":               {claims(nil, RealmRoleObolSystemAdmin), withRequireEmailVerified, false},
+		"verified in-domain, gate on: admitted":        {claims(true), withRequireEmailVerified, true},
+		"unverified in-domain, default: refused":       {claims(false, RealmRoleObolSystemAdmin), noConfigChange, false},
+		"claim absent, default: refused":               {claims(nil, RealmRoleObolSystemAdmin), noConfigChange, false},
+		"verified in-domain, default: admitted":        {claims(true), noConfigChange, true},
+		"unverified, named opt-out: admitted (compat)": {claims(false), withUnverifiedDomainOptOut, true},
 	} {
 		t.Run(name, func(t *testing.T) {
 			kc := newSyncKeycloak(t)
 			var logs bytes.Buffer
-			a := newStaffKeycloakAuth(t, kc, tc.require, &logs)
+			a := newStaffKeycloakAuth(t, kc, &logs, tc.opt)
 			kc.respondWithClaims(t, tc.claims)
 			rec := login(t, a)
 			require.Equal(t, http.StatusFound, rec.Code)
@@ -321,15 +340,26 @@ func TestCallback_RequireEmailVerified(t *testing.T) {
 	}
 }
 
-func TestNew_WarnsWhenDomainGateHasNoVerifiedGate(t *testing.T) {
-	kc := newSyncKeycloak(t)
-	var logs bytes.Buffer
-	newStaffKeycloakAuth(t, kc, false, &logs)
-	assert.Contains(t, logs.String(), logMsgDomainGateUnverified)
-
-	logs.Reset()
-	newStaffKeycloakAuth(t, kc, true, &logs)
-	assert.NotContains(t, logs.String(), logMsgDomainGateUnverified)
+func TestNew_WarnsOnlyWhenTheDomainGateOptsOutOfVerification(t *testing.T) {
+	for name, tc := range map[string]struct {
+		opt  func(*Config)
+		warn bool
+	}{
+		"named opt-out: warns":         {withUnverifiedDomainOptOut, true},
+		"default (implied gate): none": {noConfigChange, false},
+		"explicit gate: none":          {withRequireEmailVerified, false},
+	} {
+		t.Run(name, func(t *testing.T) {
+			kc := newSyncKeycloak(t)
+			var logs bytes.Buffer
+			newStaffKeycloakAuth(t, kc, &logs, tc.opt)
+			if tc.warn {
+				assert.Contains(t, logs.String(), logMsgDomainGateUnverified)
+				return
+			}
+			assert.NotContains(t, logs.String(), logMsgDomainGateUnverified)
+		})
+	}
 }
 
 func TestStaff_EndToEnd_LoginThenGate(t *testing.T) {
@@ -344,7 +374,7 @@ func TestStaff_EndToEnd_LoginThenGate(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			kc := newSyncKeycloak(t)
 			var logs bytes.Buffer
-			a := newStaffKeycloakAuth(t, kc, true, &logs)
+			a := newStaffKeycloakAuth(t, kc, &logs, withRequireEmailVerified)
 			kc.respondWithClaims(t, tc.claims)
 			cookie := sessionCookieFrom(login(t, a), syncTestCookie)
 			require.NotNil(t, cookie, "the login itself must succeed; the staff gate is per request")

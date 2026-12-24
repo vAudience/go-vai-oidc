@@ -249,7 +249,28 @@ func setSessionCookie(w http.ResponseWriter, payload *sessionPayload, key []byte
 	return nil
 }
 
+// readSession reads the session cookie(s) and re-checks the stored identity
+// against the configured identity gates (v0.43.0). Every path that serves a
+// request from a session cookie uses it — RequireSession, OptionalSession, the
+// session endpoint, revalidation (which runs on its result), session sync and
+// currentSession — so a cookie minted under another configuration (the
+// opt-out, an older release, a gate added later) is an invalid session here.
+// A session that fails wraps
+// ErrSessionInvalid; the browser signs in again and the login gates decide.
+func (a *Auth) readSession(r *http.Request) (*sessionPayload, error) {
+	payload, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+	if err != nil {
+		return nil, err
+	}
+	if gateErr := a.identityGates(&User{Email: payload.Email, EmailVerified: payload.Ev}); gateErr != nil {
+		return nil, fmt.Errorf("%s (%s): %w", errMsgSessionFailsGate, admissionReason(gateErr), ErrSessionInvalid)
+	}
+	return payload, nil
+}
+
 // readSessionCookie reads, reassembles, and decrypts the session cookie(s).
+// Callers that serve a request use Auth.readSession, which adds the identity
+// gates; only logout reads the raw cookie (for the ID-token hint).
 // Returns an error wrapping ErrNoSession, ErrSessionInvalid, or ErrSessionExpired.
 func readSessionCookie(r *http.Request, key []byte, cookieName string) (*sessionPayload, error) {
 	base, err := r.Cookie(cookieName)

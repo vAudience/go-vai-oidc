@@ -32,7 +32,26 @@ var (
 	// it for a person with no membership and no redirecting landing). Both the
 	// callback and revalidation treat it as a refusal.
 	errResolverNoUser = errors.New("vai-oidc: UserResolver returned no user")
+
+	// errResolverFailsGate marks a UserResolver whose answer no longer passes
+	// the configured identity gates (v0.43.0): typically a resolver that builds
+	// a new User and drops EmailVerified, or rewrites Email. The session is
+	// re-checked against the gates whenever it is read, so such an answer
+	// would mint a session that is refused on its first use; the login is
+	// refused here instead, with a reason that names the resolver.
+	errResolverFailsGate = errors.New("vai-oidc: UserResolver answer fails the configured identity gate")
 )
+
+// identityGates applies the configured pure identity gates to a user:
+// RequireEmailVerified, then RequireEmailDomain. It reads only the user, so it
+// runs at login, on the resolver's answer, at IssueSession and whenever a
+// session cookie is read. nil means the gates pass (or none is configured).
+func (a *Auth) identityGates(user *User) error {
+	if a.cfg.RequireEmailVerified && (user == nil || !user.EmailVerified) {
+		return ErrEmailNotVerified
+	}
+	return enforceEmailDomain(user, a.cfg.RequireEmailDomain)
+}
 
 // admitIdentity runs the login gates, in the callback's order, and then the
 // UserResolver, over an identity extracted from a verified ID token (or, at
@@ -40,8 +59,8 @@ var (
 //
 // It returns the user the session should hold, or one of:
 //
-//   - ErrEmailNotVerified — Config.RequireEmailVerified and the identity is not
-//     verified. Runs first: an unverified address makes the domain gate's
+//   - ErrEmailNotVerified — Config.RequireEmailVerified (implied by
+//     RequireEmailDomain since v0.43.0) and the identity is not verified. Runs first: an unverified address makes the domain gate's
 //     verdict meaningless, and the rejection must not depend on which domain
 //     the (unproven) address claims.
 //   - ErrEmailClaimMissing / ErrEmailDomainMismatch — Config.RequireEmailDomain.
@@ -53,11 +72,8 @@ var (
 // With no UserResolver configured the identity is returned as-is.
 func (a *Auth) admitIdentity(ctx context.Context, kind Admission, user *User) (*User, error) {
 	ctx = ContextWithAdmission(ctx, kind)
-	if a.cfg.RequireEmailVerified && (user == nil || !user.EmailVerified) {
-		return nil, ErrEmailNotVerified
-	}
-	if domainErr := enforceEmailDomain(user, a.cfg.RequireEmailDomain); domainErr != nil {
-		return nil, domainErr
+	if gateErr := a.identityGates(user); gateErr != nil {
+		return nil, gateErr
 	}
 	if a.cfg.UserResolver == nil {
 		return user, nil
@@ -68,6 +84,9 @@ func (a *Auth) admitIdentity(ctx context.Context, kind Admission, user *User) (*
 	}
 	if resolved == nil {
 		return nil, errResolverNoUser
+	}
+	if gateErr := a.identityGates(resolved); gateErr != nil {
+		return nil, errors.Join(errResolverFailsGate, gateErr)
 	}
 	return resolved, nil
 }
@@ -116,6 +135,8 @@ func AdmissionFromContext(ctx context.Context) Admission {
 // admissionReason names a refusal from admitIdentity for a log line.
 func admissionReason(err error) string {
 	switch {
+	case errors.Is(err, errResolverFailsGate):
+		return logReasonResolverFailsGate
 	case errors.Is(err, ErrEmailNotVerified):
 		return logReasonEmailUnverified
 	case errors.Is(err, ErrEmailDomainMismatch), errors.Is(err, ErrEmailClaimMissing):
@@ -141,6 +162,16 @@ func (a *Auth) logLoginRefusal(r *http.Request, user *User, err error) {
 		emailDomain = emailDomainOf(user.Email)
 	}
 	switch {
+	case errors.Is(err, errResolverFailsGate):
+		// Checked first: the joined error also matches the gate it failed, and
+		// the person's token passed that gate; the resolver's answer did not.
+		a.logger.Warn(logMsgResolverFailsGate,
+			slog.String(logKeyComponent, logComponent),
+			slog.String(logKeyReason, logReasonResolverFailsGate),
+			slog.String(logKeyGate, admissionReason(resolverError(err))),
+			slog.String(logKeySub, sub),
+			slog.String(logKeyClientIP, clientIP(r)),
+		)
 	case errors.Is(err, ErrEmailNotVerified):
 		a.logger.Warn(logMsgEmailUnverifiedRejected,
 			slog.String(logKeyComponent, logComponent),
@@ -179,7 +210,7 @@ func (a *Auth) logLoginRefusal(r *http.Request, user *User, err error) {
 func resolverError(err error) error {
 	if joined, ok := err.(interface{ Unwrap() []error }); ok {
 		for _, e := range joined.Unwrap() {
-			if !errors.Is(e, errResolverFailed) {
+			if !errors.Is(e, errResolverFailed) && !errors.Is(e, errResolverFailsGate) {
 				return e
 			}
 		}

@@ -86,10 +86,13 @@ Browser → GET /auth/login
             1. Verify ID token (signature + iss + aud) via coreos/go-oidc
             2. Extract user: Sub, Email, EmailVerified, Name, RealmRoles, ExtraClaims
                (optional) RequireEmailVerified, then RequireEmailDomain — refuse the login
-            3. (optional) UserResolver — enrich/reject (resolve org, gate domain, …)
+               (RequireEmailDomain implies RequireEmailVerified since v0.43.0)
+            3. (optional) UserResolver — enrich/reject (resolve org, gate domain, …);
+               its answer must still pass the gates of step 2 (v0.43.0)
             4. Encrypt session cookie (AES-256-GCM): Sub, Email, Name, OrgID, Memberships, Claims
        → redirect to the post-login target
-       → RequireSession middleware decrypts the cookie → *User in the request context
+       → RequireSession middleware decrypts the cookie, re-checks the stored identity against the
+         configured gates (v0.43.0; a failure is an invalid session) → *User in the request context
 ```
 
 The session cookie is `HttpOnly`, `Secure` (unless `InsecureCookie`), `SameSite=Lax`, and encrypted
@@ -327,7 +330,9 @@ those can fix the parent page's policy, and the parent page has one job:**
 ### Sessions minted by `IssueSession` (inline / ROPC login) — v0.22.0
 
 `IssueSession` mints a session from a credential exchange the consumer performed **server-side**
-(most commonly ROPC behind an inline login form). The browser therefore holds **no provider SSO
+(most commonly ROPC behind an inline login form). Since v0.43.0 it runs the configured
+`RequireEmailVerified` / `RequireEmailDomain` gates first and returns their errors without
+writing a cookie. The browser therefore holds **no provider SSO
 cookie**, by construction, and `prompt=none` answers `login_required` every time. ⛔ Before v0.22.0
 sync read that as `signed_out` and cleared every inline-login session on the first focus — enabling
 sync on a deployment with inline login signed all of those users out.
@@ -558,7 +563,11 @@ if user.IsStaff(vaioidc.VAIStaffPolicy()) { … }
   add their claims to the **ID token**, and the realm has `verifyEmail: true`.
 
 For a login-time gate (refuse the login itself rather than a route), set
-`RequireEmailVerified: true` alongside `RequireEmailDomain`.
+`RequireEmailDomain`. Since v0.43.0 it implies `RequireEmailVerified`: a login whose ID token
+does not carry `email_verified: true` is refused before the domain is compared. The only way
+back to a domain-only match is the named opt-out `AllowUnverifiedEmailDomain: true`, which
+New() announces with a WARN on every boot and refuses in combination with
+`RequireEmailVerified: true` or without a domain gate.
 
 ## Mounting under a path prefix (the portal: `app.<base>/<product>/`)
 
@@ -805,10 +814,13 @@ vaioidc.Config{
                                        // WHO is signed in, which RevalidateInterval structurally
                                        // cannot answer (default false = pre-v0.20.0). Needs no realm
                                        // change. See "Identity sync" below.
-    RequireEmailDomain   string        // reject logins whose email domain != this
+    RequireEmailDomain   string        // reject logins whose email domain != this; since v0.43.0
+                                       // it also requires email_verified=true (implies the next field)
     RequireEmailVerified bool          // reject logins without email_verified=true (v0.24.0).
-                                       // ⛔ SET IT WHENEVER RequireEmailDomain IS SET — New() warns
-                                       // otherwise. See "Staff surfaces" below.
+                                       // Implied by RequireEmailDomain since v0.43.0.
+    AllowUnverifiedEmailDomain bool    // v0.43.0 named opt-out: RequireEmailDomain matches the
+                                       // domain only (pre-v0.43.0). New() warns on every boot.
+                                       // See "Staff surfaces" below.
     DiscoveryRetryBudget time.Duration // retry cold-boot discovery failures (default 90s; <0 disables)
     IssuerURLOverride    string        // accept a different iss than the discovery URL (see below)
     Logger               *slog.Logger  // (default slog.Default())

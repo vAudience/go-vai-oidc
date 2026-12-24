@@ -78,14 +78,43 @@ func TestEnforceEmailDomain_MalformedEmailRejected(t *testing.T) {
 	}
 }
 
-func TestEnforceEmailDomain_LeadingAtTreatedAsMissingDomain(t *testing.T) {
-	// "@example.com" → LastIndex("@") = 0 → idx == 0, len-1 = 11, idx
-	// is NOT len-1 so domain part = "example.com". Match against
-	// "example.com" succeeds. Documenting the boundary here so future
-	// callers know the gate trusts whatever Keycloak issued — the
-	// upstream realm is the gate against malformed claims.
-	err := enforceEmailDomain(&User{Email: "@example.com"}, "example.com")
-	require.NoError(t, err)
+// TestEnforceEmailDomain_StrictParse pins v0.43.0: the domain gate reads the
+// claim with StaffPolicy's strict parse. Anything that is not exactly one bare
+// addr-spec is malformed (ErrEmailClaimMissing); a parsed address in another
+// domain is a mismatch.
+func TestEnforceEmailDomain_StrictParse(t *testing.T) {
+	const domain = "example.com"
+	for name, tc := range map[string]struct {
+		email string
+		want  error
+	}{
+		"plain address":            {"alice@example.com", nil},
+		"upper case":               {"ALICE@EXAMPLE.COM", nil},
+		"UTF-8 local part":         {"\u00e9va@example.com", nil},
+		"second @":                 {"a@b@example.com", ErrEmailClaimMissing},
+		"display-name form":        {"Eve <eve@example.com>", ErrEmailClaimMissing},
+		"bare angle-addr":          {"<eve@example.com>", ErrEmailClaimMissing},
+		"trailing dot":             {"eve@example.com.", ErrEmailClaimMissing},
+		"quoted local part with @": {`"a@b"@example.com`, ErrEmailClaimMissing},
+		"comment":                  {"eve(c)@example.com", ErrEmailClaimMissing},
+		"surrounding whitespace":   {" eve@example.com", ErrEmailClaimMissing},
+		"empty local part":         {"@example.com", ErrEmailClaimMissing},
+		"two addresses":            {"eve@evil.example, alice@example.com", ErrEmailClaimMissing},
+		"look-alike domain":        {"eve@evilexample.com", ErrEmailDomainMismatch},
+		"sub-domain":               {"eve@x.example.com", ErrEmailDomainMismatch},
+		"domain as a prefix":       {"eve@example.com.evil", ErrEmailDomainMismatch},
+		"domain literal":           {"eve@[192.0.2.1]", ErrEmailDomainMismatch},
+	} {
+		t.Run(name, func(t *testing.T) {
+			err := enforceEmailDomain(&User{Email: tc.email}, domain)
+			if tc.want == nil {
+				require.NoError(t, err)
+				return
+			}
+			require.Error(t, err)
+			assert.ErrorIs(t, err, tc.want)
+		})
+	}
 }
 
 func TestEmailDomainOf_HappyPath(t *testing.T) {

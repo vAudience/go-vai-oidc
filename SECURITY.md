@@ -45,14 +45,48 @@ The following are the **consumer's** responsibility and out of scope for this li
 - Correct configuration of the issuer URL, callback/redirect URIs, and client credentials.
 - Transport security (TLS) and secure cookie attributes at the deployment boundary.
 
-### `Config.RequireEmailDomain` is a domain filter, not a verification check
+### `Config.RequireEmailDomain` requires a verified address (since v0.43.0)
 
-The optional email-domain gate matches the `email` claim's **domain** only — it
-does **not** inspect `email_verified`. On a realm brokering a multi-tenant IdP
-(Microsoft Entra for any tenant), a tenant administrator can set any address
-(the "nOAuth" class), so a domain match alone is not a trust boundary.
+A domain match on its own is not a trust boundary. On a realm brokering a
+multi-tenant IdP (Microsoft Entra for any tenant), a tenant administrator can set
+any address (the "nOAuth" class).
 
-Since v0.24.0, set `Config.RequireEmailVerified: true` alongside it (New() logs a
-WARN when the domain gate is configured without it), and gate staff surfaces with
-`Auth.RequireStaff(vaioidc.VAIStaffPolicy())`, which requires `email_verified`,
-an exact parsed-domain match and a realm role together.
+Since v0.43.0, setting `RequireEmailDomain` therefore implies
+`RequireEmailVerified`: a login whose ID token does not carry
+`email_verified: true` is refused before the domain is compared. The only way
+back to a domain-only match is the named opt-out
+`Config.AllowUnverifiedEmailDomain: true`. New() logs a WARN on every boot while
+it is set, and refuses it without a domain gate or together with
+`RequireEmailVerified: true`.
+
+Since v0.43.0 the domain gate also reads the claim with the same strict parse as
+the staff predicate. The claim must be exactly one bare RFC 5322 addr-spec, and
+its domain must match exactly, ignoring case.
+- Refused as malformed: a second `@`, a display-name form, a quoted local part, a
+  comment, surrounding whitespace and a trailing dot.
+- Refused as a mismatch: a look-alike domain and a sub-domain.
+
+Gate staff surfaces with `Auth.RequireStaff(vaioidc.VAIStaffPolicy())`. It
+requires `email_verified`, that strict domain match and a realm role together, and
+it ignores the opt-out.
+
+Since v0.43.0 domains are compared with ASCII-only case folding, in the domain
+gate and in `StaffPolicy`. A non-ASCII domain matches only a configured domain that
+is itself non-ASCII.
+
+Since v0.43.0 sessions are re-checked against the configured gates when read, and
+`IssueSession` runs the same gates. A `UserResolver` answer that fails them refuses
+the login.
+
+Deployment notes:
+- `LogoutRedirect` must be reachable without a session. A refused login lands
+  there, and a gated landing page loops through the identity provider.
+- A `UserResolver` that builds a new `User` must copy `EmailVerified`.
+- An issuer that does not emit `email_verified` (such as a direct multi-tenant
+  Entra issuer) refuses every login under a domain gate. Sign in through a
+  broker that verifies addresses and maps the claim.
+- The strict parse refuses local parts with consecutive, leading or trailing dots
+  (`a..b@`).
+
+Between v0.24.0 and v0.42.x the verified gate was opt-in. New() only warned when
+the domain gate was configured without it.
