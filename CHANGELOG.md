@@ -14,16 +14,23 @@
   - the source of truth for each part: the ID token, the UserResolver's memberships, the deployment's catalogue,
     entitlements;
   - caching: `no-store`, a client holds it at most 60 s and refetches on an org switch or a `sub` change;
-  - tolerance rules;
+  - same-origin only: no CORS headers, no JSONP;
+  - tolerance rules, and what a client does with the values (text only, `https` links only, never matching accounts
+    by email, dropping the document on sign-out);
   - versioning: an integer `version`, and v1 grows only by addition.
 - New types in `shell.go`: `ShellContext`, `ShellIdentity`, `ShellOrg`, `ShellApp`, the `ShellApp*`/`ShellReason*`
   constants and `ShellContractVersion`.
   - `NewShellContext(user, apps, currentApp)` derives the identity and org halves from a session's `User`. It never
-    invents an org list from `OrgID`, never presents an org id as a name, and copies its inputs.
+    presents an org id as a name, and copies its inputs.
+  - `Orgs` lists each membership once, so at most one org is active, and always includes the active org. An active
+    org the memberships do not name is appended by its id.
+  - `CurrentApp` is `""` unless it is the key of one of the apps.
   - `ShellOrg.OrgLabel` gives the name, then the slug, then the id.
 - Nothing serves or reads the document yet. Each product's backend serves it from its own session (the doc's §3).
-- Tests are in `shell_test.go`. They include `TestShellContractDocNamesEveryField`, which fails when a Go field or
-  value is missing from the contract document.
+- Tests are in `shell_test.go`:
+  - a golden wire-shape test with every field filled in;
+  - `TestShellContractDocNamesEveryField`. It reads every JSON tag by reflection and requires a table row for it in
+    its own type's section of the contract. It also requires every `ShellApp*`/`ShellReason*` value.
 - `obolresolver.ClientVersion` is `go-vai-oidc/0.42.0`.
 
 ## v0.41.1 — 2026-12-22

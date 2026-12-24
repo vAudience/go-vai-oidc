@@ -618,9 +618,14 @@ versioning. The Go types are in `shell.go`.
 r.With(auth.RequireSession()).Get("/api/v1/shell", func(w http.ResponseWriter, r *http.Request) {
 	doc := vaioidc.NewShellContext(vaioidc.UserFromContext(r.Context()), myApps(r.Context()), "chat")
 	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
 	_ = json.NewEncoder(w).Encode(doc)
 })
 ```
+
+The route is same-origin only: it sends no `Access-Control-Allow-*` header and is never offered as JSONP, because
+the document carries the person's name, email and every org they belong to.
 
 ## Sibling hosts and cookie tossing — `CookieHostPrefix` (v0.32.0)
 

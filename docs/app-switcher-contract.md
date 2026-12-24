@@ -65,9 +65,9 @@ a version change.
 | `version` | integer | yes | The contract version the producer speaks (`ShellContractVersion`, 1). |
 | `identity` | object | yes | The signed-in person (below). |
 | `active_org` | object or `null` | yes (may be `null`) | The org this session acts in. `null` when the session has none, for example in a product that resolves no org, or at a login before onboarding. |
-| `orgs` | array | yes (may be empty) | Every org the person belongs to, the active one included. It is empty when the resolver supplied no memberships, and is **never invented** from `active_org`. |
+| `orgs` | array | yes (may be empty) | Every org the session knows the person belongs to, **once each**, and the active org **always included**. An active org the memberships do not name is appended, known by its id only. The array is empty only when the session knows no org at all. |
 | `apps` | array | yes (may be empty) | The switcher's rows, **in display order**, as the producer decided them. |
-| `current_app` | string | yes (may be `""`) | The `key` of the app serving the document, so the client can mark "you are here". |
+| `current_app` | string | yes (may be `""`) | The `key` of the app serving the document, so the client can mark "you are here". It is `""` unless it names an entry in `apps` (`NewShellContext` enforces this). |
 
 ### `identity`: who is signed in
 
@@ -93,7 +93,7 @@ example after an org switch).
 | `name` | string | yes (may be `""`) | `Membership.OrgName`. **It is never the id.** When no name is known it is `""`, and the client shows `slug`, then `id` (`ShellOrg.OrgLabel`). |
 | `slug` | string | optional | `Membership.OrgSlug`. |
 | `role` | string | optional | `Membership.Role` (owner, admin, member, …). It is display only, like `email_verified`. |
-| `active` | boolean | yes | True for the org this session acts in. Exactly one entry has it, or none. |
+| `active` | boolean | yes | True for the org this session acts in. Exactly one entry has it, or none: a membership listed twice appears once (the first entry wins). |
 
 These are not carried, on purpose:
 - **teams:** they are per org, and a switcher never needs them;
@@ -124,6 +124,16 @@ itself. A wrong `available` costs one refusal page, never access.
 
 The path is the product's choice, because API layouts differ. `GET <product prefix>/api/v1/shell` is recommended.
 
+**Same origin only: no CORS, no JSONP.** The document carries the person's name, email and every org they belong to.
+So the route:
+- sends no `Access-Control-Allow-*` header, so no other origin's script can read it;
+- is never offered as JSONP or under any callback parameter;
+- answers with `Content-Type: application/json` and `X-Content-Type-Options: nosniff`, so it cannot be loaded as a
+  script either.
+
+A product that wants another product's rows calls that product's backend server to server. It never reads them
+through the browser.
+
 **Where `apps` comes from.** From two inputs, neither of them in the product's code:
 1. **The catalogue** (key, name, url, group, order) comes from the product's deployment configuration.
 2. **The decision per row** (`state`, `reason`) comes from the product's existing entitlement reader and the
@@ -146,6 +156,15 @@ is in its own documentation.
 - An unknown `group` is shown ungrouped.
 - A document missing a required field is malformed: the client renders no switcher at all, never a partial one built
   on guesses.
+
+**What the client must do with the values.**
+- **Render every name as text, never as markup.** This covers `identity.name`, org names and slugs, and app names
+  and groups. They come from people and from configuration.
+- **Follow `url` and `avatar_url` only if they are absolute `https` URLs.** Anything else is not linked, and the
+  monogram is drawn instead of the avatar.
+- **Never identify or merge accounts by `email`.** The person is `sub`. An address can change hands and may be
+  unverified.
+- **Drop the document on sign-out**, and whenever `SessionStatus` reports no session.
 
 **Never in the document:** secrets, tokens, internal hosts, or apps the deployment does not publish.
 

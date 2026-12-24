@@ -29,7 +29,7 @@ const (
 	// ShellAppAvailable — the person can open the app with the active org.
 	ShellAppAvailable = "available"
 	// ShellAppUnavailable — listed, but the person cannot use it now; Reason says why.
-	// Whether unavailable apps are listed at all is an open product decision; a producer
+	// Whether unavailable apps are listed at all is the deployment's choice; a producer
 	// that hides them simply omits the entry.
 	ShellAppUnavailable = "unavailable"
 )
@@ -53,12 +53,13 @@ type ShellContext struct {
 	Identity ShellIdentity `json:"identity"`
 	// ActiveOrg is the org this session acts in; nil when it has none.
 	ActiveOrg *ShellOrg `json:"active_org"`
-	// Orgs is every org the person belongs to, the active one included; empty when the
-	// resolver supplied no memberships (it is never invented from ActiveOrg alone).
+	// Orgs is every org the session knows the person belongs to, once each, the active one
+	// always included; empty only when the session knows no org at all.
 	Orgs []ShellOrg `json:"orgs"`
 	// Apps is the switcher's list, in display order, as the producer decided it.
 	Apps []ShellApp `json:"apps"`
-	// CurrentApp is the Key of the app serving this document ("" when it is not in Apps).
+	// CurrentApp is the Key of the app serving this document; NewShellContext sets it to ""
+	// when that key is not among Apps.
 	CurrentApp string `json:"current_app"`
 }
 
@@ -100,8 +101,8 @@ type ShellApp struct {
 	Key string `json:"key"`
 	// Name is the product's display name, in the deployment's language.
 	Name string `json:"name"`
-	// URL is the absolute URL that opens the app (its own origin, or its app.<base>
-	// mount). It is a deployment fact; a producer never composes it from a request.
+	// URL is the absolute URL that opens the app (its own origin, or its path on a shared
+	// app origin). It is a deployment fact; a producer never composes it from a request.
 	URL string `json:"url"`
 	// Group is an optional grouping label chosen by the deployment (for example "work", "admin").
 	Group string `json:"group,omitempty"`
@@ -118,19 +119,37 @@ const pictureClaim = "picture"
 // the key of the app serving it. The identity and org halves are derived from u alone;
 // apps is copied as given (order is the producer's).
 //
+// Orgs lists each membership once (the first entry for an org id wins), so at most one
+// org is active. An active org the memberships do not name is appended, known by its id
+// only, so Orgs always includes ActiveOrg. CurrentApp is "" unless it is the Key of an
+// entry in apps.
+//
 // A nil user yields a document with an empty identity and no orgs, which a producer must
 // not serve (the endpoint requires a session): it exists so a caller never dereferences nil.
 func NewShellContext(u *User, apps []ShellApp, currentApp string) ShellContext {
-	c := ShellContext{Version: ShellContractVersion, Orgs: []ShellOrg{}, Apps: []ShellApp{}, CurrentApp: currentApp}
+	c := ShellContext{Version: ShellContractVersion, Orgs: []ShellOrg{}, Apps: []ShellApp{}}
 	c.Apps = append(c.Apps, apps...)
+	for _, a := range c.Apps {
+		if a.Key == currentApp {
+			c.CurrentApp = currentApp
+			break
+		}
+	}
 	if u == nil {
 		return c
 	}
 	c.Identity = ShellIdentity{Sub: u.Sub, Name: u.Name, Email: u.Email, EmailVerified: u.EmailVerified, AvatarURL: u.Claims[pictureClaim]}
+	seen := make(map[string]bool, len(u.Memberships))
 	for _, m := range u.Memberships {
+		if m.OrgID != "" {
+			if seen[m.OrgID] {
+				continue
+			}
+			seen[m.OrgID] = true
+		}
 		o := ShellOrg{ID: m.OrgID, Name: m.OrgName, Slug: m.OrgSlug, Role: m.Role, Active: m.OrgID != "" && m.OrgID == u.OrgID}
 		c.Orgs = append(c.Orgs, o)
-		if o.Active && c.ActiveOrg == nil {
+		if o.Active {
 			active := o
 			c.ActiveOrg = &active
 		}
@@ -138,6 +157,8 @@ func NewShellContext(u *User, apps []ShellApp, currentApp string) ShellContext {
 	if c.ActiveOrg == nil && u.OrgID != "" {
 		// An active org the memberships do not name (a resolver that sets OrgID only): it is
 		// still the org this session acts in, but nothing is known about it beyond its id.
+		o := ShellOrg{ID: u.OrgID, Active: true}
+		c.Orgs = append(c.Orgs, o)
 		c.ActiveOrg = &ShellOrg{ID: u.OrgID, Active: true}
 	}
 	return c
