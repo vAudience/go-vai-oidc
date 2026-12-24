@@ -20,9 +20,8 @@
 - **A `UserResolver` answer must still pass the gates.** A login whose resolver returns a user that fails them (for
   example, one built without `EmailVerified`) is refused with reason `resolver_answer_fails_identity_gate`. At
   revalidation, such an answer ends the session.
-- **Domains compare with ASCII-only case folding**, in the domain gate and in `StaffPolicy`. Unicode case folding
-  maps some non-ASCII letters (U+0130, U+017F, U+212A) onto ASCII ones. A non-ASCII domain now matches only a
-  configured domain that is itself non-ASCII, byte for byte apart from ASCII case.
+- **Domains are compared with ASCII-only case folding**, in the domain gate and in `StaffPolicy`. A non-ASCII domain
+  matches only a configured domain that is itself non-ASCII, byte for byte apart from ASCII case.
 - New() logs one INFO line when the domain gate implies the verified gate, and names the opt-out.
 - New `Config.AllowUnverifiedEmailDomain` is the only, named opt-out back to the domain-only match. New() logs a
   WARN on every boot while it is set. It refuses (`ErrInvalidConfig`) when:

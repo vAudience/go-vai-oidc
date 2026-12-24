@@ -46,11 +46,9 @@ func enforceEmailDomain(user *User, requiredDomain string) error {
 }
 
 // domainMatches compares a parsed domain with the configured one (v0.43.0):
-// ASCII letters are folded, nothing else, and the bytes must then be equal.
-// Unicode case folding is NOT used: it maps U+0130, U+017F and U+212A onto
-// ASCII letters, so a domain that is not the configured one would compare
-// equal. A non-ASCII domain therefore matches only a configured domain that is
-// itself non-ASCII, and then byte for byte apart from ASCII case.
+// domains are compared with ASCII-only case folding, and the bytes must then be
+// equal. A non-ASCII domain matches only a configured domain that is itself
+// non-ASCII, and then byte for byte apart from ASCII case.
 func domainMatches(got, want string) bool {
 	if !isASCII(got) && isASCII(want) {
 		return false

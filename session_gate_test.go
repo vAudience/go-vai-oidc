@@ -8,7 +8,7 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
-	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -75,7 +75,7 @@ func TestSessionRead_AppliesTheConfiguredGates(t *testing.T) {
 		"unverified in-domain (minted under the opt-out)": {gatePayload(gateTestInDomain(), false), noConfigChange, false},
 		"verified foreign domain (gate added later)":      {gatePayload(gateTestForeign, true), noConfigChange, false},
 		"verified malformed address":                      {gatePayload("a@b@"+StaffDomainVAudience, true), noConfigChange, false},
-		"verified look-alike via U+0130":                  {gatePayload("staff@vaud\u0130ence.ai", true), noConfigChange, false},
+		"verified non-ASCII domain":                       {gatePayload("staff@vaud\u0130ence.ai", true), noConfigChange, false},
 		"opt-out: unverified in-domain is served":         {gatePayload(gateTestInDomain(), false), withUnverifiedDomainOptOut, true},
 		"opt-out: foreign domain is still refused":        {gatePayload(gateTestForeign, false), withUnverifiedDomainOptOut, false},
 	} {
@@ -242,45 +242,36 @@ func TestCallback_ResolverAnswerMustStillPassTheGates(t *testing.T) {
 	}
 }
 
-func TestDomainCompare_FoldsASCIIOnly(t *testing.T) {
-	look := map[string]string{
-		"U+0130 inside":           "staff@vaud\u0130ence.ai",
-		"U+0130 in the TLD":       "staff@vaudience.a\u0130",
-		"U+0130 upper-case form":  "staff@VAUD\u0130ENCE.AI",
-		"U+017F long s":           "staff@te\u017ft.example",
-		"U+212A Kelvin sign":      "staff@\u212Aorp.example",
-		"U+0131 dotless i":        "staff@vaud\u0131ence.ai",
-		"Cyrillic a (homoglyph)":  "staff@v\u0430udience.ai",
-		"ideographic full stop":   "staff@vaudience\u3002ai",
-		"zero-width space at end": "staff@vaudience.ai\u200b",
-	}
-	targets := map[string]string{
-		"U+017F long s":      "test.example",
-		"U+212A Kelvin sign": "korp.example",
-	}
-	for name, email := range look {
-		t.Run(name, func(t *testing.T) {
-			want := StaffDomainVAudience
-			if d, ok := targets[name]; ok {
-				want = d
-			}
-			assert.Error(t, enforceEmailDomain(&User{Email: email}, want), "domain gate")
-			policy := StaffPolicy{Domain: want, Roles: []string{RealmRoleObolSystemAdmin}}
-			u := &User{Email: email, EmailVerified: true, RealmRoles: []string{RealmRoleObolSystemAdmin}}
+func TestDomainMatches_NonASCIIRefused(t *testing.T) {
+	for i, tc := range []struct{ email, domain string }{
+		{"staff@vaud\u0130ence.ai", StaffDomainVAudience},
+		{"staff@vaudience.a\u0130", StaffDomainVAudience},
+		{"staff@VAUD\u0130ENCE.AI", StaffDomainVAudience},
+		{"staff@te\u017ft.example", "test.example"},
+		{"staff@\u212Aorp.example", "korp.example"},
+		{"staff@vaud\u0131ence.ai", StaffDomainVAudience},
+		{"staff@v\u0430udience.ai", StaffDomainVAudience},
+		{"staff@vaudience\u3002ai", StaffDomainVAudience},
+		{"staff@vaudience.ai\u200b", StaffDomainVAudience},
+	} {
+		t.Run(fmt.Sprintf("case %d", i+1), func(t *testing.T) {
+			assert.Error(t, enforceEmailDomain(&User{Email: tc.email}, tc.domain), "domain gate")
+			policy := StaffPolicy{Domain: tc.domain, Roles: []string{RealmRoleObolSystemAdmin}}
+			u := &User{Email: tc.email, EmailVerified: true, RealmRoles: []string{RealmRoleObolSystemAdmin}}
 			assert.Error(t, policy.Check(u), "staff policy")
-			if want == StaffDomainVAudience {
+			if tc.domain == StaffDomainVAudience {
 				assert.Error(t, VAIStaffPolicy().Check(u), "VAIStaffPolicy")
+				assert.ErrorIs(t, enforceEmailDomain(&User{Email: tc.email}, tc.domain), ErrEmailDomainMismatch)
 			}
 		})
 	}
-	// Controls: ASCII case still folds; a non-ASCII configured domain matches
-	// itself byte for byte (ASCII case folded), and not its punycode or a
-	// Unicode-case variant.
+}
+
+func TestDomainMatches_ASCIICaseAndNonASCIIConfiguredDomain(t *testing.T) {
 	assert.NoError(t, enforceEmailDomain(&User{Email: "STAFF@VAUDIENCE.AI"}, StaffDomainVAudience))
 	assert.NoError(t, enforceEmailDomain(&User{Email: "staff@b\u00fccher.EXAMPLE"}, "b\u00fccher.example"))
 	assert.Error(t, enforceEmailDomain(&User{Email: "staff@B\u00dcCHER.example"}, "b\u00fccher.example"))
 	assert.Error(t, enforceEmailDomain(&User{Email: "staff@xn--bcher-kva.example"}, "b\u00fccher.example"))
-	assert.True(t, errors.Is(enforceEmailDomain(&User{Email: look["U+0130 inside"]}, StaffDomainVAudience), ErrEmailDomainMismatch))
 }
 
 func TestNew_LogsWhenTheVerifiedGateIsImplied(t *testing.T) {

@@ -71,9 +71,8 @@ requires `email_verified`, that strict domain match and a realm role together, a
 it ignores the opt-out.
 
 Since v0.43.0 domains are compared with ASCII-only case folding, in the domain
-gate and in `StaffPolicy`. Unicode case folding would map U+0130, U+017F and U+212A
-onto ASCII letters. A non-ASCII domain matches only a configured domain that is
-itself non-ASCII.
+gate and in `StaffPolicy`. A non-ASCII domain matches only a configured domain that
+is itself non-ASCII.
 
 Since v0.43.0 sessions are re-checked against the configured gates when read, and
 `IssueSession` runs the same gates. A `UserResolver` answer that fails them refuses
