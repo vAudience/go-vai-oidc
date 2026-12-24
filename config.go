@@ -596,7 +596,7 @@ func (c *Config) applyDefaults() {
 	// Lowercase the email-domain rule once so runtime comparisons are
 	// plain equality. Empty stays empty.
 	if c.RequireEmailDomain != "" {
-		c.RequireEmailDomain = strings.ToLower(c.RequireEmailDomain)
+		c.RequireEmailDomain = asciiLower(c.RequireEmailDomain)
 	}
 	// v0.43.0: a domain gate implies the verified-email gate. Only an explicit,
 	// named opt-out keeps the domain-only behaviour. A contradictory config

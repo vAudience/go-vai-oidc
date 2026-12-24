@@ -70,5 +70,24 @@ Gate staff surfaces with `Auth.RequireStaff(vaioidc.VAIStaffPolicy())`. It
 requires `email_verified`, that strict domain match and a realm role together, and
 it ignores the opt-out.
 
+Since v0.43.0 domains are compared with ASCII-only case folding, in the domain
+gate and in `StaffPolicy`. Unicode case folding would map U+0130, U+017F and U+212A
+onto ASCII letters. A non-ASCII domain matches only a configured domain that is
+itself non-ASCII.
+
+Since v0.43.0 sessions are re-checked against the configured gates when read, and
+`IssueSession` runs the same gates. A `UserResolver` answer that fails them refuses
+the login.
+
+Deployment notes:
+- `LogoutRedirect` must be reachable without a session. A refused login lands
+  there, and a gated landing page loops through the identity provider.
+- A `UserResolver` that builds a new `User` must copy `EmailVerified`.
+- An issuer that does not emit `email_verified` (such as a direct multi-tenant
+  Entra issuer) refuses every login under a domain gate. Sign in through a
+  broker that verifies addresses and maps the claim.
+- The strict parse refuses local parts with consecutive, leading or trailing dots
+  (`a..b@`).
+
 Between v0.24.0 and v0.42.x the verified gate was opt-in. New() only warned when
 the domain gate was configured without it.

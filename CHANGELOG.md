@@ -10,8 +10,20 @@
   `RequireEmailVerified`: `applyDefaults()` sets it whenever the domain gate is set.
   - A login whose ID token lacks `email_verified: true` is refused at the callback with reason
     `email_not_verified`, before the domain is compared.
-  - The re-resolve path uses the same admission function, so an existing session is refused at its next
-    re-resolve too.
+- **Sessions are re-checked against the configured gates when read.** With a domain or verified gate set, every path
+  that serves a request from the session cookie applies the stored `email_verified` and the strict domain check:
+  `RequireSession`, `OptionalSession`, the session endpoint, revalidation (which runs on the checked session), session
+  sync and `UpdateSession` / `AccessToken`. A session that fails is an invalid session: the browser signs in again,
+  and the login gates decide. Logout still reads the cookie unchecked, for the ID-token hint.
+- **`IssueSession` runs the same gates** and returns `ErrEmailNotVerified`, `ErrEmailClaimMissing` or
+  `ErrEmailDomainMismatch` without writing a cookie.
+- **A `UserResolver` answer must still pass the gates.** A login whose resolver returns a user that fails them (for
+  example, one built without `EmailVerified`) is refused with reason `resolver_answer_fails_identity_gate`. At
+  revalidation, such an answer ends the session.
+- **Domains compare with ASCII-only case folding**, in the domain gate and in `StaffPolicy`. Unicode case folding
+  maps some non-ASCII letters (U+0130, U+017F, U+212A) onto ASCII ones. A non-ASCII domain now matches only a
+  configured domain that is itself non-ASCII, byte for byte apart from ASCII case.
+- New() logs one INFO line when the domain gate implies the verified gate, and names the opt-out.
 - New `Config.AllowUnverifiedEmailDomain` is the only, named opt-out back to the domain-only match. New() logs a
   WARN on every boot while it is set. It refuses (`ErrInvalidConfig`) when:
   - the domain gate is empty;
@@ -31,7 +43,20 @@
     `RequireEmailDomain`. Map the claim, or set `AllowUnverifiedEmailDomain: true` deliberately.
   - With the domain gate set, an address that is not one bare addr-spec is now refused, also for a consumer that
     already set `RequireEmailVerified`.
-  - A consumer without a domain gate sees no change.
+  - Existing sessions are re-checked on their next request. A cookie without a stored `email_verified` (minted
+    before v0.24.0, under the opt-out, or before a gate was configured) signs in once more. Gate consumers see one
+    extra login per affected browser.
+  - `LogoutRedirect` must be reachable without a session. A refused login is sent there. If that page sits behind
+    `RequireSession`, the browser loops between the identity provider (whose own session is still valid) and the
+    callback.
+  - A `UserResolver` that builds a new `User` must copy `EmailVerified` (and keep `Email`), or every login is
+    refused. The bundled `obolresolver` keeps the identity it is given.
+  - An issuer that does not put `email_verified` into the ID token (for example, a direct multi-tenant Entra
+    issuer) now refuses every login under a domain gate. Sign in through a broker that verifies addresses and maps
+    the claim, rather than reaching for the opt-out.
+  - The strict parse refuses some addresses that mail servers accept: consecutive dots in the local part (`a..b@`),
+    and a leading or trailing dot.
+  - A consumer without a domain or verified gate sees no change.
 - Tests are in `email_domain_verified_test.go`, which goes end to end with the shipped default: signed ID token →
   callback → `RequireStaff`. Cases:
   - unverified in-domain, and the claim absent: the login is refused;

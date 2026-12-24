@@ -102,7 +102,7 @@ func (a *Auth) handleSessionSync(w http.ResponseWriter, r *http.Request) {
 	// contract is to compare an existing session against the browser, and a
 	// version that also minted sessions would let any page on this origin create
 	// one as a side effect of being loaded in a frame.
-	if _, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName); err != nil {
+	if _, err := a.readSession(r); err != nil {
 		a.writeSyncResult(w, SessionSyncNoSession)
 		return
 	}
@@ -168,7 +168,7 @@ func (a *Auth) handleSyncCallback(w http.ResponseWriter, r *http.Request, flow s
 	// The session may have been cleared by another request between the start of
 	// this round trip and now. There is then nothing to reconcile, and clearing
 	// an already-absent session is not an outcome worth reporting as a change.
-	payload, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+	payload, err := a.readSession(r)
 	if err != nil {
 		a.writeSyncResult(w, SessionSyncNoSession)
 		return

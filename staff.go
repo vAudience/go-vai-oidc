@@ -51,7 +51,7 @@ func VAIStaffPolicy() StaffPolicy {
 
 // normalizedDomain returns the lowercased domain without a leading "@".
 func (p StaffPolicy) normalizedDomain() string {
-	return strings.ToLower(strings.TrimPrefix(strings.TrimSpace(p.Domain), emailAtSeparator))
+	return asciiLower(strings.TrimPrefix(strings.TrimSpace(p.Domain), emailAtSeparator))
 }
 
 // Validate reports whether the policy can be evaluated. An invalid policy
@@ -91,7 +91,7 @@ func (p StaffPolicy) Check(u *User) error {
 	if !ok {
 		return errors.Join(ErrNotStaff, ErrEmailClaimMissing)
 	}
-	if domain != p.normalizedDomain() {
+	if !domainMatches(domain, p.normalizedDomain()) {
 		return errors.Join(ErrNotStaff, ErrEmailDomainMismatch)
 	}
 	for _, role := range p.Roles {

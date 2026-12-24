@@ -87,10 +87,12 @@ Browser → GET /auth/login
             2. Extract user: Sub, Email, EmailVerified, Name, RealmRoles, ExtraClaims
                (optional) RequireEmailVerified, then RequireEmailDomain — refuse the login
                (RequireEmailDomain implies RequireEmailVerified since v0.43.0)
-            3. (optional) UserResolver — enrich/reject (resolve org, gate domain, …)
+            3. (optional) UserResolver — enrich/reject (resolve org, gate domain, …);
+               its answer must still pass the gates of step 2 (v0.43.0)
             4. Encrypt session cookie (AES-256-GCM): Sub, Email, Name, OrgID, Memberships, Claims
        → redirect to the post-login target
-       → RequireSession middleware decrypts the cookie → *User in the request context
+       → RequireSession middleware decrypts the cookie, re-checks the stored identity against the
+         configured gates (v0.43.0; a failure is an invalid session) → *User in the request context
 ```
 
 The session cookie is `HttpOnly`, `Secure` (unless `InsecureCookie`), `SameSite=Lax`, and encrypted
@@ -328,7 +330,9 @@ those can fix the parent page's policy, and the parent page has one job:**
 ### Sessions minted by `IssueSession` (inline / ROPC login) — v0.22.0
 
 `IssueSession` mints a session from a credential exchange the consumer performed **server-side**
-(most commonly ROPC behind an inline login form). The browser therefore holds **no provider SSO
+(most commonly ROPC behind an inline login form). Since v0.43.0 it runs the configured
+`RequireEmailVerified` / `RequireEmailDomain` gates first and returns their errors without
+writing a cookie. The browser therefore holds **no provider SSO
 cookie**, by construction, and `prompt=none` answers `login_required` every time. ⛔ Before v0.22.0
 sync read that as `signed_out` and cleared every inline-login session on the first focus — enabling
 sync on a deployment with inline login signed all of those users out.

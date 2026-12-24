@@ -38,6 +38,9 @@ type Auth struct {
 // Returns a descriptive error wrapping ErrInvalidConfig or ErrDiscoveryFailed on failure.
 // Never panics. Starts no goroutines.
 func New(ctx context.Context, cfg Config) (*Auth, error) {
+	// v0.43.0: whether applyDefaults is about to imply the verified gate, so
+	// the boot log can say so (and name the opt-out) once it has a logger.
+	verifiedImplied := cfg.RequireEmailDomain != "" && !cfg.AllowUnverifiedEmailDomain && !cfg.RequireEmailVerified
 	cfg.applyDefaults()
 
 	key, err := cfg.validate()
@@ -62,6 +65,12 @@ func New(ctx context.Context, cfg Config) (*Auth, error) {
 	// v0.43.0: a domain gate implies RequireEmailVerified (applyDefaults). The
 	// named opt-out keeps the domain-only gate, which is not an identity check,
 	// so it is announced on every boot.
+	if verifiedImplied {
+		cfg.Logger.Info(logMsgVerifiedImplied,
+			slog.String(logKeyComponent, logComponent),
+			slog.String(logKeyRequiredDomain, cfg.RequireEmailDomain),
+			slog.String(logKeyOptOut, optOutFieldName))
+	}
 	if cfg.RequireEmailDomain != "" && cfg.AllowUnverifiedEmailDomain {
 		cfg.Logger.Warn(logMsgDomainGateUnverified,
 			slog.String(logKeyComponent, logComponent),
@@ -125,7 +134,7 @@ func (a *Auth) Routes() chi.Router {
 func (a *Auth) RequireSession() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			payload, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+			payload, err := a.readSession(r)
 			if err != nil {
 				a.logger.Warn("session validation failed",
 					slog.String(logKeyComponent, logComponent),
@@ -206,7 +215,7 @@ func (a *Auth) unauthenticated(w http.ResponseWriter, r *http.Request) {
 func (a *Auth) OptionalSession() func(http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			payload, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+			payload, err := a.readSession(r)
 			if err == nil {
 				// v0.19.0: revalidate here too. ⛔ Leaving it out of the OPTIONAL
 				// path would be the more dangerous omission, not the safer one:
@@ -429,6 +438,13 @@ func (a *Auth) VerifyIDToken(ctx context.Context, rawIDToken string) (*User, err
 func (a *Auth) IssueSession(w http.ResponseWriter, r *http.Request, user *User, rawIDToken string) error {
 	if user == nil {
 		return ErrSessionInvalid
+	}
+	// v0.43.0: the caller's alternate grant passes the same identity gates as
+	// the login callback (ErrEmailNotVerified, ErrEmailClaimMissing,
+	// ErrEmailDomainMismatch), so this entry point cannot mint a session that
+	// the configured gates would refuse.
+	if gateErr := a.identityGates(user); gateErr != nil {
+		return gateErr
 	}
 	// Build the user-visible fields via fromUser so EVERY field that round-trips
 	// through a User is persisted — kept in lockstep with handleCallback. A
@@ -1064,7 +1080,7 @@ type SessionStatus struct {
 func (a *Auth) handleSession(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set(headerCacheControl, cacheControlNoStore)
 
-	payload, err := readSessionCookie(r, a.sessionKey, a.cfg.CookieName)
+	payload, err := a.readSession(r)
 	if err == nil {
 		payload, err = a.maybeRevalidate(w, r, payload)
 	}
