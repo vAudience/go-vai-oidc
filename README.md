@@ -86,6 +86,7 @@ Browser → GET /auth/login
             1. Verify ID token (signature + iss + aud) via coreos/go-oidc
             2. Extract user: Sub, Email, EmailVerified, Name, RealmRoles, ExtraClaims
                (optional) RequireEmailVerified, then RequireEmailDomain — refuse the login
+               (RequireEmailDomain implies RequireEmailVerified since v0.43.0)
             3. (optional) UserResolver — enrich/reject (resolve org, gate domain, …)
             4. Encrypt session cookie (AES-256-GCM): Sub, Email, Name, OrgID, Memberships, Claims
        → redirect to the post-login target
@@ -558,7 +559,11 @@ if user.IsStaff(vaioidc.VAIStaffPolicy()) { … }
   add their claims to the **ID token**, and the realm has `verifyEmail: true`.
 
 For a login-time gate (refuse the login itself rather than a route), set
-`RequireEmailVerified: true` alongside `RequireEmailDomain`.
+`RequireEmailDomain`. Since v0.43.0 it implies `RequireEmailVerified`: a login whose ID token
+does not carry `email_verified: true` is refused before the domain is compared. The only way
+back to a domain-only match is the named opt-out `AllowUnverifiedEmailDomain: true`, which
+New() announces with a WARN on every boot and refuses in combination with
+`RequireEmailVerified: true` or without a domain gate.
 
 ## Mounting under a path prefix (the portal: `app.<base>/<product>/`)
 
@@ -805,10 +810,13 @@ vaioidc.Config{
                                        // WHO is signed in, which RevalidateInterval structurally
                                        // cannot answer (default false = pre-v0.20.0). Needs no realm
                                        // change. See "Identity sync" below.
-    RequireEmailDomain   string        // reject logins whose email domain != this
+    RequireEmailDomain   string        // reject logins whose email domain != this; since v0.43.0
+                                       // it also requires email_verified=true (implies the next field)
     RequireEmailVerified bool          // reject logins without email_verified=true (v0.24.0).
-                                       // ⛔ SET IT WHENEVER RequireEmailDomain IS SET — New() warns
-                                       // otherwise. See "Staff surfaces" below.
+                                       // Implied by RequireEmailDomain since v0.43.0.
+    AllowUnverifiedEmailDomain bool    // v0.43.0 named opt-out: RequireEmailDomain matches the
+                                       // domain only (pre-v0.43.0). New() warns on every boot.
+                                       // See "Staff surfaces" below.
     DiscoveryRetryBudget time.Duration // retry cold-boot discovery failures (default 90s; <0 disables)
     IssuerURLOverride    string        // accept a different iss than the discovery URL (see below)
     Logger               *slog.Logger  // (default slog.Default())

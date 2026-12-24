@@ -356,6 +356,10 @@ type Config struct {
 	// because IdP-portability matters more than tightening the check
 	// against one provider.
 	//
+	// ⛔ Since v0.43.0 a set domain gate also requires `email_verified: true`
+	// (RequireEmailVerified is implied). AllowUnverifiedEmailDomain is the only,
+	// named way back to a domain-only match.
+	//
 	// Empty (default) = no domain enforcement.
 	RequireEmailDomain string
 
@@ -365,15 +369,30 @@ type Config struct {
 	// `email_verified: true` (redirect to LogoutRedirect, WARN log with reason
 	// `email_not_verified`), BEFORE RequireEmailDomain and before UserResolver.
 	//
-	// ⛔ RECOMMENDED WHENEVER RequireEmailDomain IS SET. The domain gate reads
-	// the `email` claim only; on a realm brokering a multi-tenant IdP a tenant
-	// admin can put any address there ("nOAuth"). New() logs a WARN when the
-	// domain gate is configured without this one. It is not the default only
-	// because turning it on silently would lock out every consumer whose realm
-	// does not map the claim.
+	// ⛔ IMPLIED BY RequireEmailDomain SINCE v0.43.0. The domain gate reads the
+	// `email` claim only; on a realm brokering a multi-tenant IdP a tenant admin
+	// can put any address there ("nOAuth"), so a domain match on an unverified
+	// address is not an identity check. applyDefaults() therefore sets this to
+	// true whenever RequireEmailDomain is set, unless AllowUnverifiedEmailDomain
+	// opts out by name.
 	//
-	// Default: false (no verification enforced — pre-v0.24.0 behaviour).
+	// Default: false when RequireEmailDomain is empty; true when it is set.
 	RequireEmailVerified bool
+
+	// Optional: opt out of the verified-email default of the domain gate
+	// (v0.43.0).
+	//
+	// When true, RequireEmailDomain matches the `email` claim's domain WITHOUT
+	// requiring `email_verified: true` (the pre-v0.43.0 behaviour). Use it only
+	// for a realm whose every identity provider verifies addresses itself and
+	// does not map the claim. New() logs a WARN on every boot while it is set.
+	//
+	// It is refused at New() (ErrInvalidConfig) when RequireEmailDomain is
+	// empty (it would opt out of nothing) or when RequireEmailVerified is also
+	// true (the two contradict each other).
+	//
+	// Default: false.
+	AllowUnverifiedEmailDomain bool
 
 	// Optional: Observability.
 	Logger *slog.Logger // Structured logger (default: slog.Default())
@@ -575,6 +594,13 @@ func (c *Config) applyDefaults() {
 	if c.RequireEmailDomain != "" {
 		c.RequireEmailDomain = strings.ToLower(c.RequireEmailDomain)
 	}
+	// v0.43.0: a domain gate implies the verified-email gate. Only an explicit,
+	// named opt-out keeps the domain-only behaviour. A contradictory config
+	// (opt-out AND RequireEmailVerified) is left as written so validate()
+	// refuses it.
+	if c.RequireEmailDomain != "" && !c.AllowUnverifiedEmailDomain {
+		c.RequireEmailVerified = true
+	}
 }
 
 // validate checks that all required fields are set and the session secret is valid.
@@ -619,6 +645,17 @@ func (c *Config) validate() ([]byte, error) {
 		if strings.ContainsAny(c.RequireEmailDomain, requireEmailDomainForbiddenRunes) {
 			return nil, fmt.Errorf("RequireEmailDomain must not contain '@' or whitespace, got %q: %w",
 				c.RequireEmailDomain, ErrInvalidConfig)
+		}
+	}
+
+	// Validate the domain-gate opt-out (v0.43.0): it must name a gate that is
+	// set, and it cannot be combined with the gate it opts out of.
+	if c.AllowUnverifiedEmailDomain {
+		if c.RequireEmailDomain == "" {
+			return nil, fmt.Errorf("%s: %w", errMsgAllowUnverifiedWithoutDomain, ErrInvalidConfig)
+		}
+		if c.RequireEmailVerified {
+			return nil, fmt.Errorf("%s: %w", errMsgAllowUnverifiedWithVerified, ErrInvalidConfig)
 		}
 	}
 

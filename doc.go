@@ -34,11 +34,11 @@
 // the gate runs before UserResolver. Empty value (the default)
 // disables the check.
 //
-// This gate checks the email DOMAIN only — it does NOT inspect the
-// email_verified claim, so it is not, by itself, a trust boundary on a
-// multi-tenant IdP where a user might hold an unverified address in the
-// target domain. Set Config.RequireEmailVerified (v0.24.0) alongside it.
-// See SECURITY.md.
+// Since v0.43.0 the domain gate also requires email_verified: setting
+// RequireEmailDomain implies Config.RequireEmailVerified, because a domain
+// match on an unverified address is not a trust boundary on a multi-tenant
+// IdP. Config.AllowUnverifiedEmailDomain is the named opt-out back to a
+// domain-only match (New() warns on every boot). See SECURITY.md.
 //
 // Staff surfaces (v0.24.0): Auth.RequireStaff(VAIStaffPolicy()) is the one
 // staff predicate — a session, email_verified, an exact @vaudience.ai domain

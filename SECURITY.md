@@ -45,14 +45,25 @@ The following are the **consumer's** responsibility and out of scope for this li
 - Correct configuration of the issuer URL, callback/redirect URIs, and client credentials.
 - Transport security (TLS) and secure cookie attributes at the deployment boundary.
 
-### `Config.RequireEmailDomain` is a domain filter, not a verification check
+### `Config.RequireEmailDomain` requires a verified address (since v0.43.0)
 
-The optional email-domain gate matches the `email` claim's **domain** only — it
-does **not** inspect `email_verified`. On a realm brokering a multi-tenant IdP
-(Microsoft Entra for any tenant), a tenant administrator can set any address
-(the "nOAuth" class), so a domain match alone is not a trust boundary.
+A domain match on its own is not a trust boundary. On a realm brokering a
+multi-tenant IdP (Microsoft Entra for any tenant), a tenant administrator can set
+any address (the "nOAuth" class).
 
-Since v0.24.0, set `Config.RequireEmailVerified: true` alongside it (New() logs a
-WARN when the domain gate is configured without it), and gate staff surfaces with
-`Auth.RequireStaff(vaioidc.VAIStaffPolicy())`, which requires `email_verified`,
-an exact parsed-domain match and a realm role together.
+Since v0.43.0, setting `RequireEmailDomain` therefore implies
+`RequireEmailVerified`: a login whose ID token does not carry
+`email_verified: true` is refused before the domain is compared. The only way
+back to a domain-only match is the named opt-out
+`Config.AllowUnverifiedEmailDomain: true`. New() logs a WARN on every boot while
+it is set, and refuses it without a domain gate or together with
+`RequireEmailVerified: true`.
+
+The domain gate compares the part after the last `@`, case-insensitively and
+exactly (a look-alike or a sub-domain does not match). Gate staff surfaces with
+`Auth.RequireStaff(vaioidc.VAIStaffPolicy())`. It requires `email_verified`, an
+exact match on a strictly parsed domain and a realm role together, and it ignores
+the opt-out.
+
+Between v0.24.0 and v0.42.x the verified gate was opt-in. New() only warned when
+the domain gate was configured without it.

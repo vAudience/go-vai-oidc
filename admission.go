@@ -40,8 +40,8 @@ var (
 //
 // It returns the user the session should hold, or one of:
 //
-//   - ErrEmailNotVerified — Config.RequireEmailVerified and the identity is not
-//     verified. Runs first: an unverified address makes the domain gate's
+//   - ErrEmailNotVerified — Config.RequireEmailVerified (implied by
+//     RequireEmailDomain since v0.43.0) and the identity is not verified. Runs first: an unverified address makes the domain gate's
 //     verdict meaningless, and the rejection must not depend on which domain
 //     the (unproven) address claims.
 //   - ErrEmailClaimMissing / ErrEmailDomainMismatch — Config.RequireEmailDomain.

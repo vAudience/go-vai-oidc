@@ -1,5 +1,39 @@
 # Changelog
 
+## v0.43.0 — 2026-12-24
+
+**The email-domain gate requires a verified address by default.** ⚠️ Behaviour change for consumers that set
+`RequireEmailDomain` without `RequireEmailVerified`.
+
+- A domain match on an unverified address is not an identity check. A tenant administrator of a brokered
+  multi-tenant IdP can set any address (the "nOAuth" class). `RequireEmailDomain` therefore now implies
+  `RequireEmailVerified`: `applyDefaults()` sets it whenever the domain gate is set.
+  - A login whose ID token lacks `email_verified: true` is refused at the callback with reason
+    `email_not_verified`, before the domain is compared.
+  - The re-resolve path uses the same admission function, so an existing session is refused at its next
+    re-resolve too.
+- New `Config.AllowUnverifiedEmailDomain` is the only, named opt-out back to the domain-only match. New() logs a
+  WARN on every boot while it is set. It refuses (`ErrInvalidConfig`) when:
+  - the domain gate is empty;
+  - the opt-out is combined with `RequireEmailVerified: true`.
+- The v0.24.0 WARN ("domain gate without the verified gate") now fires only for the opt-out, because the plain
+  domain gate can no longer be unverified.
+- `RequireStaff` / `StaffPolicy.Check` are unchanged. They always required `email_verified`, and the opt-out does
+  not affect them.
+- **Upgrade:** a consumer whose realm does not put `email_verified` into the ID token now refuses every login once
+  it sets `RequireEmailDomain`. Map the claim, or set `AllowUnverifiedEmailDomain: true` deliberately. Consumers
+  that set both fields, or neither, see no change.
+- Tests are in `email_domain_verified_test.go`, which goes end to end with the shipped default: signed ID token →
+  callback → `RequireStaff`. Cases:
+  - unverified in-domain, and the claim absent: the login is refused;
+  - verified in-domain without a role: the login succeeds and the staff gate answers 403;
+  - a look-alike domain, a sub-domain, and the domain as a prefix: the login is refused;
+  - real staff: admitted;
+  - the opt-out: the login succeeds, but the staff gate still refuses an unverified address.
+
+  Also tested: the config default table and both refusals. The `staff_test.go` cases now name the opt-out where they
+  relied on the old default.
+
 ## v0.42.0 — 2026-12-24
 
 **The app-switcher contract, v1** (go-vai-oidc#10). Additive: no behaviour, route, cookie or configuration change.

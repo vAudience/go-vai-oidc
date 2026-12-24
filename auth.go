@@ -59,10 +59,10 @@ func New(ctx context.Context, cfg Config) (*Auth, error) {
 	// produces a permanently-broken consumer pod. Set
 	// `Config.DiscoveryRetryBudget = -1` (or any negative) to opt out
 	// and preserve the pre-v0.8.0 single-shot semantics.
-	// v0.24.0: a domain gate on an unverified email is not an identity check.
-	// Warn rather than refuse — the combination was the only one available
-	// before this release, and a boot failure on upgrade is not opt-in.
-	if cfg.RequireEmailDomain != "" && !cfg.RequireEmailVerified {
+	// v0.43.0: a domain gate implies RequireEmailVerified (applyDefaults). The
+	// named opt-out keeps the domain-only gate, which is not an identity check,
+	// so it is announced on every boot.
+	if cfg.RequireEmailDomain != "" && cfg.AllowUnverifiedEmailDomain {
 		cfg.Logger.Warn(logMsgDomainGateUnverified,
 			slog.String(logKeyComponent, logComponent),
 			slog.String(logKeyRequiredDomain, cfg.RequireEmailDomain))

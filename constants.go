@@ -542,7 +542,10 @@ const (
 const (
 	logMsgEmailUnverifiedRejected = "OIDC callback: unverified email rejected"
 	logReasonEmailUnverified      = "email_not_verified"
-	logMsgDomainGateUnverified    = "RequireEmailDomain is set without RequireEmailVerified; a domain match on an unverified email is not an identity check (see SECURITY.md)"
+	logMsgDomainGateUnverified    = "RequireEmailDomain is set with AllowUnverifiedEmailDomain; a domain match on an unverified email is not an identity check (see SECURITY.md)"
+
+	errMsgAllowUnverifiedWithoutDomain = "AllowUnverifiedEmailDomain is set but RequireEmailDomain is empty; there is no domain gate to opt out of"
+	errMsgAllowUnverifiedWithVerified  = "AllowUnverifiedEmailDomain and RequireEmailVerified are both set; they contradict each other"
 
 	logMsgStaffRefused       = "staff gate refused request"
 	logMsgStaffPolicyInvalid = "staff gate policy is invalid; refusing every request"
