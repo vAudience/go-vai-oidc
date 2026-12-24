@@ -604,6 +604,29 @@ skip := auth.SkipPathsWithPrefix("/deepr/auth")
   served at — both lose `/deepr` if the upstream sees `/…` and send the browser to the wrong product.
   Serve the application under the prefix end to end.
 
+## The app-switcher contract (v0.42.0)
+
+A shared app switcher reads one document per product: identity, the active org and memberships, and the app rows.
+[`docs/app-switcher-contract.md`](docs/app-switcher-contract.md) is the contract: fields, sources, caching and
+versioning. The Go types are in `shell.go`.
+- `NewShellContext(user, apps, currentApp)` fills the identity and org halves from the session.
+- The product passes in the app rows. They come from its deployment's catalogue and its entitlements.
+- The library does not serve the document. Each product serves it from its own session, behind `RequireSession`,
+  with `Cache-Control: no-store`.
+
+```go
+r.With(auth.RequireSession()).Get("/api/v1/shell", func(w http.ResponseWriter, r *http.Request) {
+	doc := vaioidc.NewShellContext(vaioidc.UserFromContext(r.Context()), myApps(r.Context()), "chat")
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("Content-Type", "application/json")
+	w.Header().Set("X-Content-Type-Options", "nosniff")
+	_ = json.NewEncoder(w).Encode(doc)
+})
+```
+
+The route is same-origin only: it sends no `Access-Control-Allow-*` header and is never offered as JSONP, because
+the document carries the person's name, email and every org they belong to.
+
 ## Sibling hosts and cookie tossing — `CookieHostPrefix` (v0.32.0)
 
 Cookies are scoped by **site**, not origin. If your login host is `auth.example.com` and
