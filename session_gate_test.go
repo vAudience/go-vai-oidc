@@ -156,7 +156,7 @@ func TestSessionRead_RevalidationRunsOnTheCheckedSession(t *testing.T) {
 	}
 }
 
-func TestSessionRead_SyncNeitherStartsNorExtendsARefusedSession(t *testing.T) {
+func TestSessionRead_SyncTreatsARefusedSessionAsNone(t *testing.T) {
 	for name, tc := range map[string]struct {
 		verified bool
 		want     SessionSyncResult
