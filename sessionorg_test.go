@@ -375,7 +375,7 @@ func TestSessionOrg_UpdateSessionCannotMoveACoveredOrganisation(t *testing.T) {
 	assert.Nil(t, persisted(t, a, rec).So, "a consumer cannot make a session covered")
 }
 
-// copper-rabbit's loop: a session from the server-side password exchange has
+// The sign-in loop: a session from the server-side password exchange has
 // a sign-in no browser knows, so it forwards no session id.
 func TestSessionOrg_AGrantMintedSessionForwardsNoSessionID(t *testing.T) {
 	b := &soBackend{chosen: soOrgA}
