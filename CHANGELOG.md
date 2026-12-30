@@ -46,6 +46,11 @@
   that must still choose, or the backend is down with nothing seated. It answers as for no session at all, never
   org-less and never as a JSON refusal. Pages, assets and forms opened from a mail run under it. A write is
   still judged.
+- **`SessionOrgPendingFromContext(ctx)`:** when OptionalSession serves a request without the session because
+  the session must choose (ORG_CHOICE_REQUIRED, with `ChooseURL`) or nothing is seated and the backend did not
+  answer (ORG_UNCONFIRMED), the application can tell that from "no session". The person is signed in, so a
+  client that sends "no session" to sign-in must answer with its own one page or refusal instead, or it loops
+  through the choice page.
 - **`change_url`:** the backend's page where the organisation is changed. It is admitted like a landing URL,
   carried in the copy (`SessionOrg.ChangeURL`) and returned in `active_org` and in every refusal.
 - **The application words the refusal:** `SessionOrg.Refuse(w, r, SessionOrgRefusal)` gets the status, the code,

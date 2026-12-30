@@ -247,6 +247,7 @@ func (a *Auth) OptionalSession() func(http.Handler) http.Handler {
 				// v0.44.0: a write is a write on an optional route too; a read
 				// that cannot be given an organisation is served as anonymous.
 				var verdict sessionOrgVerdict
+				r = withSessionOrgPendingHolder(r)
 				payload, verdict = a.judgeSessionOrg(w, r, payload, true)
 				switch verdict {
 				case sessionOrgAnswered:

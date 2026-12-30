@@ -584,16 +584,27 @@ func TestSessionOrg_AnOptionalReadWithoutAnOrganisationIsServedAnonymous(t *test
 	a := newSOAuth(t, b, nil)
 	p := coveredSession(0)
 	p.OrgID = ""
-	var ran bool
+	var ran, pending bool
 	var user *User
+	var why SessionOrgRefusal
 	h := a.OptionalSession()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		ran, user = true, UserFromContext(r.Context())
+		why, pending = SessionOrgPendingFromContext(r.Context())
 	}))
 	r := sessionRequest(t, a, p)
 	rec := httptest.NewRecorder()
 	h.ServeHTTP(rec, r)
 	assert.True(t, ran, "a page under OptionalSession is rendered")
 	assert.Nil(t, user, "but never with an org-less session")
+	require.True(t, pending, "the application learns the person is signed in and must choose")
+	assert.Equal(t, ErrCodeOrgChoiceRequired, why.Code)
+	assert.Equal(t, soChoicePage, why.ChooseURL)
+
+	// No cookie at all: nothing is pending, it is a plain anonymous visitor.
+	ran = false
+	h.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/page", nil))
+	assert.True(t, ran)
+	assert.False(t, pending)
 
 	ran = false
 	r = sessionRequestJSON(t, a, p)

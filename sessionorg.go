@@ -406,6 +406,7 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 			// organisation seated cannot be served at all.
 			if payload.OrgID == "" || (write && age > a.cfg.SessionOrg.StaleWriteMaxAge) {
 				if anonymous {
+					notePendingSessionOrg(r, unconfirmedRefusal(payload))
 					return nil, sessionOrgAnonymous
 				}
 				a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
@@ -422,10 +423,11 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 				// Nothing chosen (any more). The session STANDS — this is not
 				// "signed out" — and the application shows the choice page's
 				// address; it never redirects there itself (no loop).
+				chooseURL, _ := res.resolved.Landing.RedirectTarget()
 				if anonymous {
+					notePendingSessionOrg(r, choiceRefusal(payload, chooseURL))
 					return nil, sessionOrgAnonymous
 				}
-				chooseURL, _ := res.resolved.Landing.RedirectTarget()
 				a.refuseSessionOrgChoice(w, r, payload, chooseURL)
 				return payload, sessionOrgAnswered
 			}
@@ -436,6 +438,7 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 		// An applied answer always seats one or is refused above; this is the
 		// defensive floor, never a guess.
 		if anonymous {
+			notePendingSessionOrg(r, unconfirmedRefusal(payload))
 			return nil, sessionOrgAnonymous
 		}
 		a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
@@ -520,6 +523,7 @@ func (a *Auth) exemptVerdict(w http.ResponseWriter, r *http.Request, payload *se
 		return payload, sessionOrgServe
 	}
 	if optional {
+		notePendingSessionOrg(r, choiceRefusal(payload, ""))
 		return nil, sessionOrgAnonymous
 	}
 	a.refuseSessionOrgChoice(w, r, payload, "")
@@ -583,16 +587,70 @@ func (a *Auth) refuseSessionOrg(w http.ResponseWriter, r *http.Request, p *sessi
 	if status == http.StatusConflict {
 		body.Error = msgOrgChanged
 	} else {
-		body.Error = msgOrgUnconfirmed
+		body = unconfirmedRefusal(p)
 		w.Header().Set(headerRetryAfter, strconv.Itoa(sessionOrgRetryAfterSeconds))
 	}
 	a.writeSessionOrgRefusal(w, r, p, body)
 }
 
 func (a *Auth) refuseSessionOrgChoice(w http.ResponseWriter, r *http.Request, p *sessionPayload, chooseURL string) {
-	a.writeSessionOrgRefusal(w, r, p, SessionOrgRefusal{
+	a.writeSessionOrgRefusal(w, r, p, choiceRefusal(p, chooseURL))
+}
+
+// unconfirmedRefusal is the refusal for "the backend could not confirm the
+// organisation" (503 ORG_UNCONFIRMED).
+func unconfirmedRefusal(p *sessionPayload) SessionOrgRefusal {
+	return SessionOrgRefusal{
+		Status: http.StatusServiceUnavailable, Error: msgOrgUnconfirmed, Code: ErrCodeOrgUnconfirmed,
+		ActiveOrg: activeOrgStatus(p),
+	}
+}
+
+// choiceRefusal is the refusal for "this session must choose an organisation
+// first" (409 ORG_CHOICE_REQUIRED).
+func choiceRefusal(p *sessionPayload, chooseURL string) SessionOrgRefusal {
+	return SessionOrgRefusal{
 		Status: http.StatusConflict, Error: msgOrgChoice, Code: ErrCodeOrgChoiceRequired, ChooseURL: chooseURL,
-	})
+		ActiveOrg: activeOrgStatus(p),
+	}
+}
+
+type sessionOrgPendingKey struct{}
+
+// sessionOrgPending is the per-request holder OptionalSession puts on the
+// context before it judges, so a request served WITHOUT the session because
+// the session must choose (or nothing is seated and the backend is down) can
+// say so to the application.
+type sessionOrgPending struct {
+	refusal *SessionOrgRefusal
+}
+
+func withSessionOrgPendingHolder(r *http.Request) *http.Request {
+	return r.WithContext(context.WithValue(r.Context(), sessionOrgPendingKey{}, &sessionOrgPending{}))
+}
+
+func notePendingSessionOrg(r *http.Request, body SessionOrgRefusal) {
+	if h, ok := r.Context().Value(sessionOrgPendingKey{}).(*sessionOrgPending); ok {
+		h.refusal = &body
+	}
+}
+
+// SessionOrgPendingFromContext reports whether OptionalSession served this
+// request without the session BECAUSE the session cannot be given an
+// organisation now: it must choose one first (Code ORG_CHOICE_REQUIRED, with
+// ChooseURL when the backend named its page), or nothing is seated and the
+// backend did not answer (Code ORG_UNCONFIRMED). The person IS signed in.
+//
+// ⚠️ An application whose client answers "no session" by sending the browser to
+// sign-in must check this first, and answer with its own one page (or, for an
+// API call, the refusal) instead: sign-in would land on the choice page again,
+// which is the loop the contract forbids.
+func SessionOrgPendingFromContext(ctx context.Context) (SessionOrgRefusal, bool) {
+	h, ok := ctx.Value(sessionOrgPendingKey{}).(*sessionOrgPending)
+	if !ok || h.refusal == nil {
+		return SessionOrgRefusal{}, false
+	}
+	return *h.refusal, true
 }
 
 func (a *Auth) writeSessionOrgRefusal(w http.ResponseWriter, r *http.Request, p *sessionPayload, body SessionOrgRefusal) {
