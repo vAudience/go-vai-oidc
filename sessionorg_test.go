@@ -494,3 +494,100 @@ func TestSessionOrg_ASharedAnswerAgesFromWhenItWasGiven(t *testing.T) {
 	a.applyResolution(p, &User{OrgID: soOrgA, Memberships: p.Mbs, SessionOrg: &SessionOrg{OrgID: soOrgA}}, answered)
 	assert.Equal(t, answered.UnixMilli(), p.So.At, "the copy is as old as the answer, not as the moment it was applied")
 }
+
+func TestSessionOrg_RoutePatterns(t *testing.T) {
+	pats := []string{"/api/v1/chat/sessions/{sessionID}/voice", "/exports/*", "/a/{x}/b/*", "/exact"}
+	for path, want := range map[string]bool{
+		"/api/v1/chat/sessions/s1/voice":   true,
+		"/api/v1/chat/sessions//voice":     false,
+		"/api/v1/chat/sessions/s1/stream":  false,
+		"/api/v1/chat/sessions/s1/voice/x": false,
+		"/exports":                         true,
+		"/exports/1/send":                  true,
+		"/a/7/b":                           true,
+		"/a/7/b/c/d":                       true,
+		"/a//b/c":                          false,
+		"/exact":                           true,
+		"/exact/":                          false,
+	} {
+		assert.Equal(t, want, matchesAnyRoute(path, pats), path)
+	}
+}
+
+func TestSessionOrg_AWebSocketUpgradeMayStateTheOrganisationInTheQuery(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg.ActingGETs = []string{"/voice/{id}"} })
+	ws := func(query, header string) (*httptest.ResponseRecorder, *soServed) {
+		got := &soServed{}
+		h := a.RequireSession()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) { got.ran = true }))
+		r := sessionRequestJSON(t, a, coveredSession(0))
+		r.URL.Path = "/voice/7"
+		r.URL.RawQuery = query
+		r.Header.Set("Upgrade", "websocket")
+		r.Header.Set("Connection", "keep-alive, Upgrade")
+		if header != "" {
+			r.Header.Set(soHeaderValue, header)
+		}
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, r)
+		return rec, got
+	}
+	_, got := ws("vai_org="+soOrgA, "")
+	assert.True(t, got.ran, "the query states the organisation on an upgrade")
+	rec, got := ws("vai_org="+soOrgB, "")
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	rec, got = ws("vai_org="+soOrgB, soOrgA)
+	assert.False(t, got.ran, "two different statements are no statement")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+
+	// Not an upgrade: the query is never read.
+	rec, got = serveSO(t, a, coveredSession(0), http.MethodPost, soPathWrite+"?vai_org="+soOrgA, "")
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestSessionOrg_SignOutAndExemptPathsAreNeverJudged(t *testing.T) {
+	b := &soBackend{chosen: ""}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg.ExemptPaths = []string{"/assets/*"} })
+	p := coveredSession(0)
+	p.OrgID = ""
+	for _, path := range []string{"/auth/logout", "/assets/app.js"} {
+		_, got := serveSO(t, a, p, http.MethodPost, path, "")
+		assert.True(t, got.ran, path)
+	}
+	assert.Zero(t, b.calls.Load(), "an exempt route does not even ask")
+}
+
+func TestSessionOrg_AnOptionalReadWithoutAnOrganisationIsServedAnonymous(t *testing.T) {
+	b := &soBackend{chosen: ""}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(0)
+	p.OrgID = ""
+	var ran bool
+	var user *User
+	h := a.OptionalSession()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		ran, user = true, UserFromContext(r.Context())
+	}))
+	r := sessionRequest(t, a, p)
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	assert.True(t, ran, "a page under OptionalSession is rendered")
+	assert.Nil(t, user, "but never with an org-less session")
+
+	ran = false
+	r = sessionRequestJSON(t, a, p)
+	r.Method = http.MethodPost
+	rec = httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	assert.False(t, ran, "a write is a write on an optional route")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestSessionOrg_TheChangePageTravelsWithTheCopy(t *testing.T) {
+	const change = "https://id.example/app/org"
+	p := coveredSession(0)
+	p.fromUser(&User{OrgID: soOrgA, Memberships: p.Mbs, SessionOrg: &SessionOrg{OrgID: soOrgA, Revision: 3, ChangeURL: change}})
+	assert.Equal(t, change, p.toUser().SessionOrg.ChangeURL)
+	assert.Equal(t, change, activeOrgStatus(p).ChangeURL)
+}

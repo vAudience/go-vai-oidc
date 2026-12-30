@@ -111,6 +111,8 @@ type sessionOrgCopy struct {
 	// At is when the backend last confirmed the copy, in unix milliseconds.
 	// ⛔ fromUser never writes it: only an answer of the backend does.
 	At int64 `json:"t,omitempty"`
+	// Cu is the backend's page where the organisation is changed.
+	Cu string `json:"cu,omitempty"`
 }
 
 // isGrantMinted reports whether the session was minted by IssueSession from an
@@ -141,7 +143,7 @@ func (p *sessionPayload) sessionOrg() *SessionOrg {
 	if p.So == nil {
 		return nil
 	}
-	return &SessionOrg{OrgID: p.OrgID, Revision: p.So.Rev}
+	return &SessionOrg{OrgID: p.OrgID, Revision: p.So.Rev, ChangeURL: p.So.Cu}
 }
 
 // fromUser updates the payload's user-visible fields from a User.
@@ -164,6 +166,7 @@ func (p *sessionPayload) fromUser(u *User) {
 		p.So = &sessionOrgCopy{}
 	}
 	p.So.Rev = u.SessionOrg.Revision
+	p.So.Cu = u.SessionOrg.ChangeURL
 }
 
 // encryptSession serializes and encrypts a session payload.

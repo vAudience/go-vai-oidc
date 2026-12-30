@@ -32,6 +32,22 @@
     `Retry-After`.
   - A session with no organisation seated is not served.
   - Nobody is signed out.
+- **Route patterns** for `ActingGETs` and the new `ExemptPaths`:
+  - an exact path;
+  - a prefix with `/*`;
+  - `{name}` segments, each standing for one non-empty segment.
+- **WebSocket upgrades:** a browser cannot set a header on one. On an upgrade only, the organisation may stand in
+  the query parameter `SessionOrg.QueryParam` (default `vai_org`). A header and a query that differ are refused.
+- **Exempt routes are never judged:**
+  - the library's own routes (sign-in, callback, **sign-out**, session, session sync) under the mount that
+    `LoginPath` names, so sign-out works for a session that still has to choose;
+  - `ExemptPaths`.
+- **OptionalSession serves a read without the session when no organisation can be given.** That is a session
+  that must still choose, or the backend is down with nothing seated. It answers as for no session at all, never
+  org-less and never as a JSON refusal. Pages, assets and forms opened from a mail run under it. A write is
+  still judged.
+- **`change_url`:** the backend's page where the organisation is changed. It is admitted like a landing URL,
+  carried in the copy (`SessionOrg.ChangeURL`) and returned in `active_org` and in every refusal.
 - **The application words the refusal:** `SessionOrg.Refuse(w, r, SessionOrgRefusal)` gets the status, the code,
   the active organisation and the choice page. Without the hook, the body is JSON.
 - **The session endpoint carries `active_org`** (id, name, revision), so a page can compare the revision on focus.

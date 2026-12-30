@@ -134,6 +134,10 @@ type IdentityEnsureRequest struct {
 type IdentityEnsureActiveOrg struct {
 	OrgID    string `json:"org_id"`
 	Revision int64  `json:"revision"`
+	// ChangeURL is the backend's page where the organisation is changed. It
+	// is admitted like a landing URL (absolute http/https, no credentials, the
+	// pinned hosts when configured); one that fails is dropped, never followed.
+	ChangeURL string `json:"change_url,omitempty"`
 }
 
 // IdentityEnsureMembership mirrors obol's per-membership response
@@ -311,7 +315,7 @@ func New(cfg Config) vaioidc.UserResolver {
 		}
 
 		landing := admitLanding(inner.Landing, allowedHosts)
-		sessionOrg, soErr := decodeActiveOrg(inner.ActiveOrg, sessionID != "")
+		sessionOrg, soErr := decodeActiveOrg(inner.ActiveOrg, sessionID != "", allowedHosts)
 		if soErr != nil {
 			return nil, soErr
 		}
@@ -470,21 +474,31 @@ func admitLanding(in *IdentityEnsureLanding, allowedHosts []string) *vaioidc.Lan
 	if !vaioidc.LandingDecisionRedirects(in.Decision) {
 		return out
 	}
-	u, err := url.Parse(in.LandingURL)
+	out.URL = admitURL(in.LandingURL, allowedHosts)
+	return out
+}
+
+// admitURL returns raw when it is an absolute http/https URL with a host, no
+// embedded credentials and, when hosts are pinned, a pinned host; else "".
+// One admission for every backend-supplied address a browser may be sent to.
+func admitURL(raw string, allowedHosts []string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
-		return out
+		return ""
 	}
 	if u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS {
-		return out
+		return ""
 	}
 	if u.Host == "" || u.User != nil {
-		return out
+		return ""
 	}
 	if len(allowedHosts) > 0 && !hostAllowed(u.Host, allowedHosts) {
-		return out
+		return ""
 	}
-	out.URL = in.LandingURL
-	return out
+	return raw
 }
 
 const (
@@ -524,7 +538,7 @@ func hostAllowed(host string, allowed []string) bool {
 // decodeActiveOrg reads the backend's `active_org`. It is honoured only when a
 // session id was SENT: an answer about a sign-in nobody asked about is ignored,
 // so the field can never switch on the contract by itself.
-func decodeActiveOrg(raw json.RawMessage, asked bool) (*vaioidc.SessionOrg, error) {
+func decodeActiveOrg(raw json.RawMessage, asked bool, allowedHosts []string) (*vaioidc.SessionOrg, error) {
 	if !asked || len(raw) == 0 {
 		return nil, nil
 	}
@@ -538,5 +552,5 @@ func decodeActiveOrg(raw json.RawMessage, asked bool) (*vaioidc.SessionOrg, erro
 	if ao.OrgID == "" {
 		return nil, errors.New("obolresolver: active_org names no org_id")
 	}
-	return &vaioidc.SessionOrg{OrgID: ao.OrgID, Revision: ao.Revision}, nil
+	return &vaioidc.SessionOrg{OrgID: ao.OrgID, Revision: ao.Revision, ChangeURL: admitURL(ao.ChangeURL, allowedHosts)}, nil
 }

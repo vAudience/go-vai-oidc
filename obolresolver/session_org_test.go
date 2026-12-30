@@ -119,3 +119,19 @@ func TestSessionOrg_ActiveOrgArms(t *testing.T) {
 		}
 	})
 }
+
+func TestSessionOrg_ChangeURLIsAdmittedLikeALandingURL(t *testing.T) {
+	on := vaioidc.ContextWithSessionOrg(context.Background())
+	for raw, want := range map[string]string{
+		"https://id.example/app/org":   "https://id.example/app/org",
+		"javascript:alert(1)":          "",
+		"https://user:pw@id.example/x": "",
+		"/relative":                    "",
+	} {
+		data := `{"user_id":"u",` + soTwoOrgs + `,"active_org":{"org_id":"org-a","revision":1,"change_url":"` + raw + `"}}`
+		u := soResolve(t, soServer(t, data, nil), on, soTestSid)
+		if u.SessionOrg == nil || u.SessionOrg.ChangeURL != want {
+			t.Fatalf("%s: SessionOrg = %+v, want change_url %q", raw, u.SessionOrg, want)
+		}
+	}
+}

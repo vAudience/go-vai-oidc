@@ -182,15 +182,19 @@ func (a *Auth) RequireSession() func(http.Handler) http.Handler {
 				return
 			}
 
-			// v0.44.0: the sign-in's organisation (Config.SessionOrg).
-			payload, verdict := a.enforceSessionOrg(w, r, payload)
-			switch verdict {
-			case sessionOrgAnswered:
-				return
-			case sessionOrgEnded:
-				a.unauthenticated(w, r)
-				return
-			case sessionOrgServe:
+			// v0.44.0: the sign-in's organisation (Config.SessionOrg). The
+			// library's own routes and ExemptPaths are never judged.
+			if !a.sessionOrgExempt(r) {
+				var verdict sessionOrgVerdict
+				payload, verdict = a.enforceSessionOrg(w, r, payload, false)
+				switch verdict {
+				case sessionOrgAnswered:
+					return
+				case sessionOrgEnded, sessionOrgAnonymous:
+					a.unauthenticated(w, r)
+					return
+				case sessionOrgServe:
+				}
 			}
 
 			// v0.30.0 (go-vai-oidc#20): the payload THIS request was served with
@@ -241,15 +245,18 @@ func (a *Auth) OptionalSession() func(http.Handler) http.Handler {
 				// which is what OptionalSession already does with no session at all.
 				payload, err = a.maybeRevalidate(w, r, payload)
 			}
-			if err == nil {
-				// v0.44.0: a write is a write on an optional route too.
+			if err == nil && !a.sessionOrgExempt(r) {
+				// v0.44.0: a write is a write on an optional route too; a read
+				// that cannot be given an organisation is served as anonymous.
 				var verdict sessionOrgVerdict
-				payload, verdict = a.enforceSessionOrg(w, r, payload)
+				payload, verdict = a.enforceSessionOrg(w, r, payload, true)
 				switch verdict {
 				case sessionOrgAnswered:
 					return
 				case sessionOrgEnded:
 					err = ErrSessionRevoked
+				case sessionOrgAnonymous:
+					err = ErrNoSession
 				case sessionOrgServe:
 				}
 			}
@@ -1130,11 +1137,11 @@ func (a *Auth) handleSession(w http.ResponseWriter, r *http.Request) {
 		// v0.44.0: a page asks here on focus whether the organisation moved.
 		// It is a GET, so the copy is brought to the read age, never judged.
 		var verdict sessionOrgVerdict
-		payload, verdict = a.enforceSessionOrg(w, r, payload)
+		payload, verdict = a.enforceSessionOrg(w, r, payload, false)
 		switch verdict {
 		case sessionOrgAnswered:
 			return
-		case sessionOrgEnded:
+		case sessionOrgEnded, sessionOrgAnonymous:
 			err = ErrSessionRevoked
 		case sessionOrgServe:
 		}

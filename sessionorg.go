@@ -65,6 +65,10 @@ type SessionOrg struct {
 	// Revision grows by one with every change of the choice. A page compares it
 	// on focus to learn that the organisation moved under it.
 	Revision int64 `json:"revision,omitempty"`
+	// ChangeURL is the backend's page where the organisation is changed, an
+	// absolute URL already admitted by the resolver; empty = none configured
+	// (show the name without a link). A page may append its return address.
+	ChangeURL string `json:"change_url,omitempty"`
 }
 
 // SessionOrgConfig switches on and tunes the one-organisation-per-sign-in
@@ -91,6 +95,18 @@ type SessionOrgConfig struct {
 	// organisation its page was built for. Default "X-Vai-Org".
 	Header string
 
+	// QueryParam is where a WebSocket upgrade — and ONLY an upgrade, because a
+	// browser cannot set a header on one — may state the organisation when the
+	// header is absent. Default "vai_org". When both are present and differ,
+	// the request is refused. It is an organisation id, never a secret.
+	QueryParam string
+
+	// ExemptPaths are routes the check never judges (same patterns as
+	// ActingGETs). The library's own routes (sign-in, callback, sign-out,
+	// session, session sync) under the mount LoginPath names are always exempt:
+	// sign-out must work for a session that still has to choose.
+	ExemptPaths []string
+
 	// ReadMaxAge bounds the age of the copy a read is served with. Default 30s.
 	ReadMaxAge time.Duration
 	// WriteMaxAge bounds the age of the copy a write is judged against.
@@ -111,6 +127,7 @@ type SessionOrgConfig struct {
 
 const (
 	defaultSessionOrgHeader           = "X-Vai-Org"
+	defaultSessionOrgQueryParam       = "vai_org"
 	defaultSessionOrgReadMaxAge       = 30 * time.Second
 	defaultSessionOrgWriteMaxAge      = 2 * time.Second
 	defaultSessionOrgStaleWriteMaxAge = 60 * time.Second
@@ -180,6 +197,9 @@ func (c *SessionOrgConfig) applyDefaults() {
 	if c.Header == "" {
 		c.Header = defaultSessionOrgHeader
 	}
+	if c.QueryParam == "" {
+		c.QueryParam = defaultSessionOrgQueryParam
+	}
 	if c.ReadMaxAge <= 0 {
 		c.ReadMaxAge = defaultSessionOrgReadMaxAge
 	}
@@ -201,9 +221,17 @@ func (c *Config) validateSessionOrg() error {
 	if c.SessionOrg.ActingGETs == nil {
 		return fmt.Errorf("SessionOrg.ActingGETs must be stated when SessionOrg.Enabled (an empty, non-nil list says there is no acting GET): %w", ErrInvalidConfig)
 	}
-	for _, p := range c.SessionOrg.ActingGETs {
-		if !strings.HasPrefix(p, "/") {
-			return fmt.Errorf("SessionOrg.ActingGETs entry %q must be an absolute path: %w", p, ErrInvalidConfig)
+	for _, list := range []struct {
+		name     string
+		patterns []string
+	}{{"ActingGETs", c.SessionOrg.ActingGETs}, {"ExemptPaths", c.SessionOrg.ExemptPaths}} {
+		for _, p := range list.patterns {
+			if !strings.HasPrefix(p, "/") {
+				return fmt.Errorf("SessionOrg.%s entry %q must be an absolute path: %w", list.name, p, ErrInvalidConfig)
+			}
+			if strings.Contains(p, "{}") {
+				return fmt.Errorf("SessionOrg.%s entry %q has an unnamed placeholder: %w", list.name, p, ErrInvalidConfig)
+			}
 		}
 	}
 	if c.SessionOrg.WriteMaxAge > c.SessionOrg.ReadMaxAge {
@@ -251,18 +279,45 @@ func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 }
 
 func (a *Auth) isActingGET(path string) bool {
-	for _, p := range a.cfg.SessionOrg.ActingGETs {
-		if prefix, ok := strings.CutSuffix(p, actingGETPrefixSuffix); ok {
-			if path == prefix || strings.HasPrefix(path, prefix+"/") {
-				return true
-			}
-			continue
-		}
-		if path == p {
+	return matchesAnyRoute(path, a.cfg.SessionOrg.ActingGETs)
+}
+
+// matchesAnyRoute reports whether path matches one of the route patterns: an
+// exact path, a prefix ending in "/*" (the prefix itself and everything below
+// it), or a path whose `{name}` segments each stand for exactly one non-empty
+// segment (and may be combined with a trailing "/*").
+func matchesAnyRoute(path string, patterns []string) bool {
+	for _, p := range patterns {
+		if routeMatches(path, p) {
 			return true
 		}
 	}
 	return false
+}
+
+func routeMatches(path, pattern string) bool {
+	prefix, tree := strings.CutSuffix(pattern, actingGETPrefixSuffix)
+	ps := strings.Split(prefix, "/")
+	xs := strings.Split(path, "/")
+	if len(xs) < len(ps) || (!tree && len(xs) != len(ps)) {
+		return false
+	}
+	for i, seg := range ps {
+		if isRoutePlaceholder(seg) {
+			if xs[i] == "" {
+				return false
+			}
+			continue
+		}
+		if xs[i] != seg {
+			return false
+		}
+	}
+	return true
+}
+
+func isRoutePlaceholder(seg string) bool {
+	return len(seg) > 2 && strings.HasPrefix(seg, "{") && strings.HasSuffix(seg, "}")
 }
 
 // sessionOrgVerdict is what enforceSessionOrg decided.
@@ -275,11 +330,14 @@ const (
 	sessionOrgAnswered
 	// sessionOrgEnded: the session no longer stands; treat as signed out.
 	sessionOrgEnded
+	// sessionOrgAnonymous: serve the request WITHOUT the session (optional
+	// routes only); the session itself stands.
+	sessionOrgAnonymous
 )
 
 // enforceSessionOrg brings a covered session's copy to the age the request
 // needs and judges a write against the browser's stated organisation.
-func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload *sessionPayload) (*sessionPayload, sessionOrgVerdict) {
+func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload *sessionPayload, optional bool) (*sessionPayload, sessionOrgVerdict) {
 	if payload == nil || payload.So == nil {
 		// Not covered: today's path, without the header check.
 		return payload, sessionOrgServe
@@ -296,6 +354,11 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 		return payload, sessionOrgServe
 	}
 	write := a.SessionOrgJudgesAsWrite(r)
+	// ⚠️ On an OPTIONAL route a read that cannot be given an organisation is
+	// served WITHOUT the session (as for no session at all), never org-less and
+	// never as a JSON refusal: OptionalSession is what pages, assets and forms
+	// opened from a mail run under. A write is a write on any route.
+	anonymous := optional && !write
 	maxAge := a.cfg.SessionOrg.ReadMaxAge
 	if write {
 		maxAge = a.cfg.SessionOrg.WriteMaxAge
@@ -320,6 +383,9 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 			// goes on only while the copy is young enough; a session with no
 			// organisation seated cannot be served at all.
 			if payload.OrgID == "" || (write && age > a.cfg.SessionOrg.StaleWriteMaxAge) {
+				if anonymous {
+					return nil, sessionOrgAnonymous
+				}
 				a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
 				return payload, sessionOrgAnswered
 			}
@@ -334,6 +400,9 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 				// Nothing chosen (any more). The session STANDS — this is not
 				// "signed out" — and the application shows the choice page's
 				// address; it never redirects there itself (no loop).
+				if anonymous {
+					return nil, sessionOrgAnonymous
+				}
 				chooseURL, _ := res.resolved.Landing.RedirectTarget()
 				a.refuseSessionOrgChoice(w, r, payload, chooseURL)
 				return payload, sessionOrgAnswered
@@ -342,16 +411,70 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 	}
 
 	if payload.OrgID == "" {
-		// An applied answer always seats one (admission and re-resolution
-		// guarantee it); this is the defensive floor, never a guess.
+		// An applied answer always seats one or is refused above; this is the
+		// defensive floor, never a guess.
+		if anonymous {
+			return nil, sessionOrgAnonymous
+		}
 		a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
 		return payload, sessionOrgAnswered
 	}
-	if write && r.Header.Get(a.cfg.SessionOrg.Header) != payload.OrgID {
-		a.refuseSessionOrg(w, r, payload, http.StatusConflict, ErrCodeOrgChanged)
-		return payload, sessionOrgAnswered
+	if write {
+		if stated, ok := a.statedOrg(r); !ok || stated != payload.OrgID {
+			a.refuseSessionOrg(w, r, payload, http.StatusConflict, ErrCodeOrgChanged)
+			return payload, sessionOrgAnswered
+		}
 	}
 	return payload, sessionOrgServe
+}
+
+// statedOrg is the organisation the browser states for r: the header, or —
+// on a WebSocket upgrade only, where a browser cannot set a header — the
+// query parameter. Two different statements are no statement (ok false).
+func (a *Auth) statedOrg(r *http.Request) (string, bool) {
+	header := r.Header.Get(a.cfg.SessionOrg.Header)
+	if !isWebSocketUpgrade(r) {
+		return header, header != ""
+	}
+	query := r.URL.Query().Get(a.cfg.SessionOrg.QueryParam)
+	switch {
+	case header != "" && query != "" && header != query:
+		return "", false
+	case header != "":
+		return header, true
+	default:
+		return query, query != ""
+	}
+}
+
+func isWebSocketUpgrade(r *http.Request) bool {
+	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
+		headerHasToken(r.Header.Get("Connection"), "upgrade")
+}
+
+func headerHasToken(v, token string) bool {
+	for _, part := range strings.Split(v, ",") {
+		if strings.EqualFold(strings.TrimSpace(part), token) {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionOrgExempt reports whether the middleware must not judge r: the
+// library's own routes under the mount LoginPath names, and ExemptPaths.
+func (a *Auth) sessionOrgExempt(r *http.Request) bool {
+	if !a.cfg.SessionOrg.Enabled {
+		return false
+	}
+	if mount, ok := strings.CutSuffix(a.cfg.LoginPath, pathLogin); ok {
+		for _, own := range a.SkipPaths() {
+			if r.URL.Path == mount+own {
+				return true
+			}
+		}
+	}
+	return matchesAnyRoute(r.URL.Path, a.cfg.SessionOrg.ExemptPaths)
 }
 
 // SessionOrgRefusal is a refused request: the default JSON body, and what
@@ -373,16 +496,17 @@ type SessionOrgRefusal struct {
 
 // ActiveOrgStatus names the organisation of the sign-in for a page.
 type ActiveOrgStatus struct {
-	OrgID    string `json:"org_id"`
-	OrgName  string `json:"org_name,omitempty"`
-	Revision int64  `json:"revision,omitempty"`
+	OrgID     string `json:"org_id"`
+	OrgName   string `json:"org_name,omitempty"`
+	Revision  int64  `json:"revision,omitempty"`
+	ChangeURL string `json:"change_url,omitempty"`
 }
 
 func activeOrgStatus(p *sessionPayload) *ActiveOrgStatus {
 	if p == nil || p.So == nil || p.OrgID == "" {
 		return nil
 	}
-	out := &ActiveOrgStatus{OrgID: p.OrgID, Revision: p.So.Rev}
+	out := &ActiveOrgStatus{OrgID: p.OrgID, Revision: p.So.Rev, ChangeURL: p.So.Cu}
 	for _, m := range p.Mbs {
 		if m.OrgID == p.OrgID {
 			out.OrgName = m.OrgName
