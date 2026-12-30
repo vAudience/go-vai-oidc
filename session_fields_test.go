@@ -161,5 +161,6 @@ func userToPayloadFieldNames() []struct{ user, payload string } {
 		{"Claims", "Claims"},
 		{"RealmRoles", "Rls"},
 		{"SessionID", "Sid"},
+		{"SessionOrg", "So"},
 	}
 }

@@ -1,0 +1,507 @@
+package vaioidc
+
+// One sign-in, one organisation (v0.44.0) — Config.SessionOrg.
+//
+// # What it is for
+//
+// A person who belongs to several organisations chooses ONE of them right
+// after signing in, on the identity backend's own page, and that choice holds
+// for every application of the realm at once. The applications keep no
+// organisation of their own: what a session holds is a COPY of the backend's
+// answer, with an age, and this file decides when the copy is old enough to be
+// asked again and what a request may do in the meantime.
+//
+// # How the answer arrives
+//
+// The UserResolver carries it. When SessionOrg.Enabled, the library tells the
+// resolver so on the context (SessionOrgRequested); a resolver that supports
+// the contract then forwards the sign-in's session id (User.SessionID, the
+// verified ID token's `sid`) and sets User.SessionOrg from the backend's answer.
+//
+//   - User.SessionOrg == nil — the backend did not answer under the contract
+//     for this person (not covered, an older backend, or no `sid` to send).
+//     Everything runs exactly as without this feature, header check included.
+//   - User.SessionOrg.OrgID != "" — the organisation chosen for this sign-in.
+//     It must be one of User.Memberships, and it IS the session's OrgID.
+//   - User.SessionOrg.OrgID == "" — nothing is chosen yet (or the chosen one is
+//     no longer the person's). ⛔ No organisation is seated, and the first
+//     membership is NOT a fallback: a login is admitted only when the landing
+//     decision redirects to the backend's choice page; a live session ends.
+//
+// # What a request may do (the middleware)
+//
+//   - A read is served from a copy at most SessionOrg.ReadMaxAge old (30 s).
+//   - A write — every method but GET, HEAD and OPTIONS, plus the GET routes the
+//     application names as acting (SessionOrg.ActingGETs) — needs a copy at
+//     most SessionOrg.WriteMaxAge old (2 s), and the browser must state the
+//     organisation its page was built for in SessionOrg.Header. A missing or
+//     different value is answered 409 ORG_CHANGED and the handler never runs,
+//     so nothing is written in either organisation.
+//   - When the backend does not answer: reads go on with the copy; writes go on
+//     with a copy at most SessionOrg.StaleWriteMaxAge old (60 s), then 503 with
+//     Retry-After. Nobody is signed out because the backend is down.
+//
+// Every session this library serves is a browser session (it is a cookie), so
+// every covered session is judged. Callers without a browser — API keys,
+// service calls, a person's bearer token — never reach this middleware.
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net/http"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+// SessionOrg is the identity backend's answer about the organisation chosen
+// for one sign-in (v0.44.0). See the file comment for what each value means.
+type SessionOrg struct {
+	// OrgID is the organisation chosen for this sign-in; empty = none chosen.
+	OrgID string `json:"org_id,omitempty"`
+	// Revision grows by one with every change of the choice. A page compares it
+	// on focus to learn that the organisation moved under it.
+	Revision int64 `json:"revision,omitempty"`
+}
+
+// SessionOrgConfig switches on and tunes the one-organisation-per-sign-in
+// contract. The zero value is OFF: nothing is sent and nothing is judged.
+type SessionOrgConfig struct {
+	// Enabled turns the contract on for this application. It requires a
+	// UserResolver (the answer arrives through it). Turning it off is the way
+	// back: sessions that carry a copy are then served by today's rules, and
+	// the resolver stops forwarding the session id.
+	Enabled bool
+
+	// ActingGETs names the GET routes that ACT (start a model call, send an
+	// export, …) and are therefore judged as writes. An entry is an exact path,
+	// or a prefix ending in "/*". Paths are matched against r.URL.Path as the
+	// middleware sees it (after any prefix the router strips).
+	//
+	// ⛔ IT MUST BE STATED. New() refuses Enabled with a nil slice: an
+	// application with no acting GET says so with an empty, non-nil slice, so
+	// that "nobody thought about it" cannot look like "there are none". Test
+	// the list with Auth.SessionOrgJudgesAsWrite.
+	ActingGETs []string
+
+	// Header is the request header in which the browser states the
+	// organisation its page was built for. Default "X-Vai-Org".
+	Header string
+
+	// ReadMaxAge bounds the age of the copy a read is served with. Default 30s.
+	ReadMaxAge time.Duration
+	// WriteMaxAge bounds the age of the copy a write is judged against.
+	// Default 2s.
+	WriteMaxAge time.Duration
+	// StaleWriteMaxAge is how old a copy may be for a write to go on while the
+	// backend does not answer. Past it a write answers 503. Default 60s.
+	StaleWriteMaxAge time.Duration
+
+	// Refuse writes the answer to a refused request, so an application can
+	// word it in its own error envelope. The PACKAGE decides; the hook only
+	// words it, and it must answer refusal.Status. Nil = the default JSON body
+	// (SessionOrgRefusal). ⛔ It must not redirect a browser to ChooseURL on
+	// its own: a person who came back from the choice page without choosing
+	// would loop. Show one page with the reason and a button instead.
+	Refuse func(w http.ResponseWriter, r *http.Request, refusal SessionOrgRefusal)
+}
+
+const (
+	defaultSessionOrgHeader           = "X-Vai-Org"
+	defaultSessionOrgReadMaxAge       = 30 * time.Second
+	defaultSessionOrgWriteMaxAge      = 2 * time.Second
+	defaultSessionOrgStaleWriteMaxAge = 60 * time.Second
+
+	// sessionOrgRetryAfterSeconds is the Retry-After of a 503 while the backend
+	// does not answer.
+	sessionOrgRetryAfterSeconds = 5
+
+	// actingGETPrefixSuffix marks an ActingGETs entry as a prefix.
+	actingGETPrefixSuffix = "/*"
+
+	// ErrCodeOrgChanged is the code of the 409 a write gets when the browser's
+	// organisation is not the sign-in's (or it named none).
+	ErrCodeOrgChanged = "ORG_CHANGED"
+	// ErrCodeOrgUnconfirmed is the code of the 503 a request gets when the
+	// organisation cannot be confirmed because the backend does not answer.
+	ErrCodeOrgUnconfirmed = "ORG_UNCONFIRMED"
+	// ErrCodeOrgChoiceRequired is the code of the 409 a request gets while no
+	// organisation is chosen for the sign-in (or the chosen one is no longer
+	// the person's). The session stands; ChooseURL names the choice page.
+	ErrCodeOrgChoiceRequired = "ORG_CHOICE_REQUIRED"
+
+	msgOrgChanged     = "the organisation of this sign-in has changed; reload the page"
+	msgOrgUnconfirmed = "the organisation of this sign-in cannot be confirmed right now; try again"
+	msgOrgChoice      = "choose the organisation for this sign-in first"
+
+	logMsgSessionOrgRefused = "session organisation: request refused"
+	logMsgSessionOrgPinned  = "session organisation: UpdateSession may not change a covered session's organisation; kept"
+	headerRetryAfter        = "Retry-After"
+	logKeySessionOrgCode    = "code"
+)
+
+var (
+	// errSessionOrgNotMember marks an answer whose chosen organisation is not
+	// one of the person's memberships. Fail closed: the copy would seat an
+	// organisation the same answer says the person does not belong to.
+	errSessionOrgNotMember = errors.New("vai-oidc: session organisation is not one of the memberships")
+	// errSessionOrgUnchosen marks an answer with no organisation chosen and no
+	// redirect to the page where one is chosen.
+	errSessionOrgUnchosen = errors.New("vai-oidc: no session organisation chosen and no choice page to send the browser to")
+)
+
+type sessionOrgKey struct{}
+
+// ContextWithSessionOrg returns ctx marked as the library marks it when
+// SessionOrg.Enabled, so a resolver's covered arm can be tested.
+func ContextWithSessionOrg(ctx context.Context) context.Context {
+	return context.WithValue(ctx, sessionOrgKey{}, true)
+}
+
+// SessionOrgRequested reports whether the library asks the resolver for the
+// sign-in's organisation (SessionOrg.Enabled). A resolver forwards the session
+// id ONLY then: an answer under the contract is safe only where the library
+// enforces it.
+func SessionOrgRequested(ctx context.Context) bool {
+	if ctx == nil {
+		return false
+	}
+	on, _ := ctx.Value(sessionOrgKey{}).(bool)
+	return on
+}
+
+func (c *SessionOrgConfig) applyDefaults() {
+	if c.Header == "" {
+		c.Header = defaultSessionOrgHeader
+	}
+	if c.ReadMaxAge <= 0 {
+		c.ReadMaxAge = defaultSessionOrgReadMaxAge
+	}
+	if c.WriteMaxAge <= 0 {
+		c.WriteMaxAge = defaultSessionOrgWriteMaxAge
+	}
+	if c.StaleWriteMaxAge <= 0 {
+		c.StaleWriteMaxAge = defaultSessionOrgStaleWriteMaxAge
+	}
+}
+
+func (c *Config) validateSessionOrg() error {
+	if !c.SessionOrg.Enabled {
+		return nil
+	}
+	if c.UserResolver == nil {
+		return fmt.Errorf("SessionOrg.Enabled is set but UserResolver is nil: the organisation arrives through the resolver: %w", ErrInvalidConfig)
+	}
+	if c.SessionOrg.ActingGETs == nil {
+		return fmt.Errorf("SessionOrg.ActingGETs must be stated when SessionOrg.Enabled (an empty, non-nil list says there is no acting GET): %w", ErrInvalidConfig)
+	}
+	for _, p := range c.SessionOrg.ActingGETs {
+		if !strings.HasPrefix(p, "/") {
+			return fmt.Errorf("SessionOrg.ActingGETs entry %q must be an absolute path: %w", p, ErrInvalidConfig)
+		}
+	}
+	if c.SessionOrg.WriteMaxAge > c.SessionOrg.ReadMaxAge {
+		return fmt.Errorf("SessionOrg.WriteMaxAge must not exceed ReadMaxAge: %w", ErrInvalidConfig)
+	}
+	return nil
+}
+
+// admitSessionOrg applies the contract to an admitted answer: a chosen
+// organisation becomes the session's OrgID, none chosen seats none. It returns
+// an error for an answer the contract does not admit.
+func admitSessionOrg(u *User) error {
+	if u == nil || u.SessionOrg == nil {
+		return nil
+	}
+	if u.SessionOrg.OrgID != "" {
+		if !isMemberOf(u.Memberships, u.SessionOrg.OrgID) {
+			return errSessionOrgNotMember
+		}
+		u.OrgID = u.SessionOrg.OrgID
+		return nil
+	}
+	// ⛔ Never the first membership: that is the fallback the contract forbids.
+	u.OrgID = ""
+	if _, redirects := u.Landing.RedirectTarget(); !redirects {
+		return errSessionOrgUnchosen
+	}
+	return nil
+}
+
+// SessionOrgJudgesAsWrite reports whether the middleware judges r as a write:
+// every method but GET, HEAD and OPTIONS, and the GET routes named in
+// SessionOrg.ActingGETs. Applications test their acting routes with it.
+func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
+	switch r.Method {
+	case http.MethodGet:
+		return a.isActingGET(r.URL.Path)
+	case http.MethodHead, http.MethodOptions:
+		return false
+	default:
+		return true
+	}
+}
+
+func (a *Auth) isActingGET(path string) bool {
+	for _, p := range a.cfg.SessionOrg.ActingGETs {
+		if prefix, ok := strings.CutSuffix(p, actingGETPrefixSuffix); ok {
+			if path == prefix || strings.HasPrefix(path, prefix+"/") {
+				return true
+			}
+			continue
+		}
+		if path == p {
+			return true
+		}
+	}
+	return false
+}
+
+// sessionOrgVerdict is what enforceSessionOrg decided.
+type sessionOrgVerdict int
+
+const (
+	// sessionOrgServe: serve the request with the returned payload.
+	sessionOrgServe sessionOrgVerdict = iota
+	// sessionOrgAnswered: the response is written; do not call the handler.
+	sessionOrgAnswered
+	// sessionOrgEnded: the session no longer stands; treat as signed out.
+	sessionOrgEnded
+)
+
+// enforceSessionOrg brings a covered session's copy to the age the request
+// needs and judges a write against the browser's stated organisation.
+func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload *sessionPayload) (*sessionPayload, sessionOrgVerdict) {
+	if !a.cfg.SessionOrg.Enabled || payload == nil || payload.So == nil {
+		// Not covered: today's path, without the header check.
+		return payload, sessionOrgServe
+	}
+	write := a.SessionOrgJudgesAsWrite(r)
+	maxAge := a.cfg.SessionOrg.ReadMaxAge
+	if write {
+		maxAge = a.cfg.SessionOrg.WriteMaxAge
+	}
+	now := a.clock()
+	age := now.Sub(time.UnixMilli(payload.So.At))
+
+	if payload.OrgID == "" || age > maxAge {
+		res := a.sessionOrgFlights.do(r.Context(), flightKey(flightKindSessionOrg, payload.Sub, payload.Sid), now, maxAge, a.clock, func() sessionOrgResult {
+			ctx, cancel := sharedContext(r)
+			defer cancel()
+			leader := *payload
+			outcome, resolved := a.reresolve(ctx, r.URL.Path, &leader, nil)
+			return sessionOrgResult{outcome: outcome, resolved: resolved}
+		})
+		switch res.outcome {
+		case reresolveEnded:
+			clearSessionCookie(w, a.cfg.CookieName, a.cfg.CookiePath, a.cfg.secureCookie())
+			return nil, sessionOrgEnded
+		case reresolveSoft:
+			// The backend did not answer. Reads go on with the copy; a write
+			// goes on only while the copy is young enough; a session with no
+			// organisation seated cannot be served at all.
+			if payload.OrgID == "" || (write && age > a.cfg.SessionOrg.StaleWriteMaxAge) {
+				a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
+				return payload, sessionOrgAnswered
+			}
+		case reresolveApplied:
+			a.applyResolution(payload, res.resolved)
+			if payload.So != nil {
+				payload.So.At = res.at.UnixMilli()
+			}
+			a.writeSession(w, payload)
+			if payload.So == nil {
+				// The backend moved this person back to today's path.
+				return payload, sessionOrgServe
+			}
+			if payload.OrgID == "" {
+				// Nothing chosen (any more). The session STANDS — this is not
+				// "signed out" — and the application shows the choice page's
+				// address; it never redirects there itself (no loop).
+				chooseURL, _ := res.resolved.Landing.RedirectTarget()
+				a.refuseSessionOrgChoice(w, r, payload, chooseURL)
+				return payload, sessionOrgAnswered
+			}
+		}
+	}
+
+	if payload.OrgID == "" {
+		// An applied answer always seats one (admission and re-resolution
+		// guarantee it); this is the defensive floor, never a guess.
+		a.refuseSessionOrg(w, r, payload, http.StatusServiceUnavailable, ErrCodeOrgUnconfirmed)
+		return payload, sessionOrgAnswered
+	}
+	if write && r.Header.Get(a.cfg.SessionOrg.Header) != payload.OrgID {
+		a.refuseSessionOrg(w, r, payload, http.StatusConflict, ErrCodeOrgChanged)
+		return payload, sessionOrgAnswered
+	}
+	return payload, sessionOrgServe
+}
+
+// SessionOrgRefusal is a refused request: the default JSON body, and what
+// SessionOrgConfig.Refuse receives.
+type SessionOrgRefusal struct {
+	// Status is the HTTP status the answer must carry (409 or 503).
+	Status int    `json:"-"`
+	Error  string `json:"error"`
+	// Code is ErrCodeOrgChanged, ErrCodeOrgChoiceRequired or
+	// ErrCodeOrgUnconfirmed.
+	Code string `json:"code"`
+	// ChooseURL is the backend's choice page, on ErrCodeOrgChoiceRequired
+	// (empty when the backend named none).
+	ChooseURL string `json:"choose_url,omitempty"`
+	// ActiveOrg is the organisation of this sign-in, when one is seated: the
+	// page shows its name and offers a reload.
+	ActiveOrg *ActiveOrgStatus `json:"active_org,omitempty"`
+}
+
+// ActiveOrgStatus names the organisation of the sign-in for a page.
+type ActiveOrgStatus struct {
+	OrgID    string `json:"org_id"`
+	OrgName  string `json:"org_name,omitempty"`
+	Revision int64  `json:"revision,omitempty"`
+}
+
+func activeOrgStatus(p *sessionPayload) *ActiveOrgStatus {
+	if p == nil || p.So == nil || p.OrgID == "" {
+		return nil
+	}
+	out := &ActiveOrgStatus{OrgID: p.OrgID, Revision: p.So.Rev}
+	for _, m := range p.Mbs {
+		if m.OrgID == p.OrgID {
+			out.OrgName = m.OrgName
+			break
+		}
+	}
+	return out
+}
+
+func (a *Auth) refuseSessionOrg(w http.ResponseWriter, r *http.Request, p *sessionPayload, status int, code string) {
+	body := SessionOrgRefusal{Status: status, Code: code, ActiveOrg: activeOrgStatus(p)}
+	if status == http.StatusConflict {
+		body.Error = msgOrgChanged
+	} else {
+		body.Error = msgOrgUnconfirmed
+		w.Header().Set(headerRetryAfter, strconv.Itoa(sessionOrgRetryAfterSeconds))
+	}
+	a.writeSessionOrgRefusal(w, r, p, body)
+}
+
+func (a *Auth) refuseSessionOrgChoice(w http.ResponseWriter, r *http.Request, p *sessionPayload, chooseURL string) {
+	a.writeSessionOrgRefusal(w, r, p, SessionOrgRefusal{
+		Status: http.StatusConflict, Error: msgOrgChoice, Code: ErrCodeOrgChoiceRequired, ChooseURL: chooseURL,
+	})
+}
+
+func (a *Auth) writeSessionOrgRefusal(w http.ResponseWriter, r *http.Request, p *sessionPayload, body SessionOrgRefusal) {
+	a.logger.Info(logMsgSessionOrgRefused,
+		slog.String(logKeyComponent, logComponent),
+		slog.String(logKeySub, p.Sub),
+		slog.String(logKeySessionOrgCode, body.Code),
+		slog.String(logKeyPath, r.URL.Path),
+	)
+	w.Header().Set(headerCacheControl, cacheControlNoStore)
+	if a.cfg.SessionOrg.Refuse != nil {
+		a.cfg.SessionOrg.Refuse(w, r, body)
+		return
+	}
+	writeJSON(w, body.Status, body)
+}
+
+// sessionOrgResult is one shared answer of the backend.
+type sessionOrgResult struct {
+	outcome  reresolveOutcome
+	resolved *User
+	at       time.Time
+}
+
+type sessionOrgCall struct {
+	done chan struct{}
+	res  sessionOrgResult
+}
+
+// sessionOrgFlights shares one backend call among the requests of one sign-in
+// that need it at the same time. ⚠️ A FINISHED answer is reused only while it
+// is younger than the age the asking request needs, which is why this is not
+// revalFlights: its 10-second retention would let a write be judged on an
+// answer older than WriteMaxAge.
+type sessionOrgFlights struct {
+	mu    sync.Mutex
+	calls map[string]*sessionOrgCall
+}
+
+func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, maxAge time.Duration, clock func() time.Time, fn func() sessionOrgResult) sessionOrgResult {
+	g.mu.Lock()
+	if g.calls == nil {
+		g.calls = make(map[string]*sessionOrgCall)
+	}
+	for k, c := range g.calls {
+		select {
+		case <-c.done:
+			if now.Sub(c.res.at) > defaultSessionOrgReadMaxAge {
+				delete(g.calls, k)
+			}
+		default:
+		}
+	}
+	if c, ok := g.calls[key]; ok {
+		select {
+		case <-c.done:
+			if now.Sub(c.res.at) <= maxAge {
+				g.mu.Unlock()
+				return c.res
+			}
+		default:
+			g.mu.Unlock()
+			select {
+			case <-c.done:
+				return c.res
+			case <-ctx.Done():
+				return sessionOrgResult{outcome: reresolveSoft, at: now}
+			}
+		}
+	}
+	c := &sessionOrgCall{done: make(chan struct{})}
+	g.calls[key] = c
+	g.mu.Unlock()
+
+	completed := false
+	defer func() {
+		g.mu.Lock()
+		if !completed {
+			c.res = sessionOrgResult{outcome: reresolveSoft, at: clock()}
+			delete(g.calls, key)
+		}
+		close(c.done)
+		g.mu.Unlock()
+	}()
+	res := fn()
+	res.at = clock()
+	c.res = res
+	completed = true
+	return res
+}
+
+// applyUserMutation persists a consumer's change to the session user. ⛔ On a
+// covered session the organisation is the backend's and nothing a consumer
+// writes moves it: OrgID and the copy are restored, and a consumer cannot make
+// an uncovered session covered either (v0.44.0).
+func (a *Auth) applyUserMutation(payload *sessionPayload, user *User) {
+	pinnedOrg, pinnedCopy := payload.OrgID, payload.So
+	payload.fromUser(user)
+	if pinnedCopy == nil {
+		payload.So = nil
+		return
+	}
+	if payload.OrgID != pinnedOrg {
+		a.logger.Warn(logMsgSessionOrgPinned,
+			slog.String(logKeyComponent, logComponent),
+			slog.String(logKeySub, payload.Sub),
+		)
+	}
+	payload.OrgID = pinnedOrg
+	payload.So = pinnedCopy
+}

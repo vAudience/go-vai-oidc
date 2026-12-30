@@ -96,6 +96,21 @@ type sessionPayload struct {
 	// mergeRefreshedAuthTime's never-advance rule — so neither a UserResolver's
 	// answer nor an UpdateSession mutation can move it.
 	Aut int64 `json:"aut,omitempty"`
+
+	// So (v0.44.0) is the copy of the sign-in's organisation answer
+	// (Config.SessionOrg). Nil — and absent on every older cookie — means the
+	// session is not covered and runs as before. The organisation itself is
+	// OrgID; So carries the revision and WHEN the copy was confirmed.
+	So *sessionOrgCopy `json:"so,omitempty"`
+}
+
+// sessionOrgCopy is the session's copy of the sign-in's organisation answer.
+type sessionOrgCopy struct {
+	// Rev is the backend's revision of the choice.
+	Rev int64 `json:"r,omitempty"`
+	// At is when the backend last confirmed the copy, in unix milliseconds.
+	// ⛔ fromUser never writes it: only an answer of the backend does.
+	At int64 `json:"t,omitempty"`
 }
 
 // isGrantMinted reports whether the session was minted by IssueSession from an
@@ -117,7 +132,16 @@ func (p *sessionPayload) toUser() *User {
 		RealmRoles:    p.Rls,
 		SessionID:     p.Sid,
 		AuthTime:      timeOrZero(p.Aut),
+		SessionOrg:    p.sessionOrg(),
 	}
+}
+
+// sessionOrg renders the copy as the public answer, or nil when not covered.
+func (p *sessionPayload) sessionOrg() *SessionOrg {
+	if p.So == nil {
+		return nil
+	}
+	return &SessionOrg{OrgID: p.OrgID, Revision: p.So.Rev}
 }
 
 // fromUser updates the payload's user-visible fields from a User.
@@ -132,6 +156,14 @@ func (p *sessionPayload) fromUser(u *User) {
 	p.Claims = u.Claims
 	p.Rls = u.RealmRoles
 	p.Sid = u.SessionID
+	if u.SessionOrg == nil {
+		p.So = nil
+		return
+	}
+	if p.So == nil {
+		p.So = &sessionOrgCopy{}
+	}
+	p.So.Rev = u.SessionOrg.Revision
 }
 
 // encryptSession serializes and encrypts a session payload.

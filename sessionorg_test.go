@@ -1,0 +1,463 @@
+package vaioidc
+
+// Behaviour tests for Config.SessionOrg (v0.44.0): one sign-in, one
+// organisation. A real Auth from New() over a fake IdP and a fake resolver
+// whose answer the test sets; every test drives the production middleware.
+
+import (
+	"context"
+	"encoding/base64"
+	"encoding/json"
+	"errors"
+	"io"
+	"log/slog"
+	"net/http"
+	"net/http/httptest"
+	"strconv"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/stretchr/testify/assert"
+	"github.com/stretchr/testify/require"
+)
+
+const (
+	soOrgA        = "org-a"
+	soOrgB        = "org-b"
+	soOrgNameA    = "Alpha"
+	soOrgNameB    = "Beta"
+	soSid         = "sid-1"
+	soActingGET   = "/stream/start"
+	soActingTree  = "/exports/*"
+	soChoicePage  = "https://id.example/app/choose"
+	soPathWrite   = "/items"
+	soHeaderValue = "X-Vai-Org"
+)
+
+// soBackend is the identity backend: the test sets the chosen organisation
+// (or none, or "uncovered", or an outage) and reads what it was asked.
+type soBackend struct {
+	mu        sync.Mutex
+	chosen    string // "" = none chosen
+	revision  int64
+	uncovered bool
+	down      bool
+	delay     time.Duration
+	calls     atomic.Int64
+	lastSID   string
+	lastAsked bool
+}
+
+func (b *soBackend) set(f func(*soBackend)) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	f(b)
+}
+
+func (b *soBackend) resolve(ctx context.Context, in *User) (*User, error) {
+	b.calls.Add(1)
+	if b.delay > 0 {
+		time.Sleep(b.delay)
+	}
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.lastSID = in.SessionID
+	b.lastAsked = SessionOrgRequested(ctx)
+	if b.down {
+		return nil, errors.New("backend unavailable")
+	}
+	out := *in
+	out.Memberships = []Membership{{OrgID: soOrgA, OrgName: soOrgNameA}, {OrgID: soOrgB, OrgName: soOrgNameB}}
+	out.OrgID = soOrgA // the legacy default pick, which the contract must override
+	if b.uncovered || in.SessionID == "" || !SessionOrgRequested(ctx) {
+		return &out, nil
+	}
+	out.SessionOrg = &SessionOrg{OrgID: b.chosen, Revision: b.revision}
+	if b.chosen == "" {
+		out.Landing = &Landing{Decision: LandingDecisionOrgSelection, URL: soChoicePage}
+	}
+	return &out, nil
+}
+
+func newSOAuth(t *testing.T, b *soBackend, mutate func(*Config)) *Auth {
+	t.Helper()
+	kc := newSyncKeycloak(t)
+	return newReresAuth(t, kc, &fakeResolver{answer: func(*User) (*User, error) { return nil, nil }}, func(c *Config) {
+		c.UserResolver = b.resolve
+		c.ReresolveOnRevalidate = false
+		c.SessionOrg = SessionOrgConfig{Enabled: true, ActingGETs: []string{soActingGET, soActingTree}}
+		if mutate != nil {
+			mutate(c)
+		}
+	})
+}
+
+// coveredSession is a live session whose copy says org A, confirmed age ago.
+func coveredSession(age time.Duration) *sessionPayload {
+	p := agedSession(0)
+	p.Sid = soSid
+	p.OrgID = soOrgA
+	p.Mbs = []Membership{{OrgID: soOrgA, OrgName: soOrgNameA}, {OrgID: soOrgB, OrgName: soOrgNameB}}
+	p.So = &sessionOrgCopy{Rev: 1, At: time.Now().Add(-age).UnixMilli()}
+	return p
+}
+
+type soServed struct {
+	ran  bool
+	user *User
+}
+
+func serveSO(t *testing.T, a *Auth, p *sessionPayload, method, path, header string) (*httptest.ResponseRecorder, *soServed) {
+	t.Helper()
+	got := &soServed{}
+	h := a.RequireSession()(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+		got.ran = true
+		got.user = UserFromContext(r.Context())
+	}))
+	r := sessionRequestJSON(t, a, p)
+	r.Method = method
+	r.URL.Path = path
+	if header != "" {
+		r.Header.Set(soHeaderValue, header)
+	}
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	return rec, got
+}
+
+func refusal(t *testing.T, rec *httptest.ResponseRecorder) SessionOrgRefusal {
+	t.Helper()
+	var body SessionOrgRefusal
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &body))
+	return body
+}
+
+func TestSessionOrg_AYoungCopyServesAReadWithoutAskingTheBackend(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(10*time.Second), http.MethodGet, "/page", "")
+	require.True(t, got.ran, "status %d", rec.Code)
+	assert.Equal(t, soOrgA, got.user.OrgID)
+	assert.Zero(t, b.calls.Load(), "a copy younger than the read age must not ask the backend")
+}
+
+func TestSessionOrg_AnOldCopyIsReCheckedWithTheSignInIDAndTheChoiceWins(t *testing.T) {
+	b := &soBackend{chosen: soOrgB, revision: 2}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(31*time.Second), http.MethodGet, "/page", "")
+	require.True(t, got.ran)
+	assert.Equal(t, int64(1), b.calls.Load())
+	assert.Equal(t, soSid, b.lastSID, "the sign-in id must be forwarded")
+	assert.True(t, b.lastAsked, "the resolver must be told the contract is enforced")
+	assert.Equal(t, soOrgB, got.user.OrgID, "the backend's choice decides, not the first membership")
+	require.NotNil(t, got.user.SessionOrg)
+	assert.Equal(t, int64(2), got.user.SessionOrg.Revision)
+	p := persisted(t, a, rec)
+	assert.Equal(t, soOrgB, p.OrgID)
+	assert.InDelta(t, time.Now().UnixMilli(), p.So.At, 5000, "the copy is confirmed now")
+}
+
+// Contract § 5 test 1: switch in the backend; the old tab sends → 409 and the
+// handler (the write) never runs.
+func TestSessionOrg_AStaleTabsWriteIsRefusedAndNothingRuns(t *testing.T) {
+	b := &soBackend{chosen: soOrgB, revision: 2}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(5*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	assert.False(t, got.ran, "nothing may be written in either organisation")
+	require.Equal(t, http.StatusConflict, rec.Code)
+	body := refusal(t, rec)
+	assert.Equal(t, ErrCodeOrgChanged, body.Code)
+	require.NotNil(t, body.ActiveOrg)
+	assert.Equal(t, soOrgB, body.ActiveOrg.OrgID)
+	assert.Equal(t, soOrgNameB, body.ActiveOrg.OrgName)
+	assert.Equal(t, int64(1), b.calls.Load(), "a write older than the write age is re-checked")
+}
+
+func TestSessionOrg_AWriteNamingTheActiveOrgIsServed(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	_, got := serveSO(t, a, coveredSession(5*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	require.True(t, got.ran)
+	assert.Equal(t, soOrgA, got.user.OrgID)
+}
+
+func TestSessionOrg_AWriteWithoutTheHeaderIsRefused(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(0), http.MethodDelete, soPathWrite, "")
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+func TestSessionOrg_ActingGETsAreJudgedAsWrites(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	for path, acts := range map[string]bool{
+		soActingGET: true, "/exports": true, "/exports/7/send": true,
+		"/stream/start/x": false, "/exportsx": false, "/page": false,
+	} {
+		r := httptest.NewRequest(http.MethodGet, path, nil)
+		assert.Equal(t, acts, a.SessionOrgJudgesAsWrite(r), path)
+	}
+	for _, m := range []string{http.MethodHead, http.MethodOptions} {
+		assert.False(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(m, soActingGET, nil)), m)
+	}
+	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
+		assert.True(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(m, "/page", nil)), m)
+	}
+	rec, got := serveSO(t, a, coveredSession(0), http.MethodGet, soActingGET, "")
+	assert.False(t, got.ran, "an acting GET without the header is refused like a write")
+	assert.Equal(t, http.StatusConflict, rec.Code)
+}
+
+// Contract § 5 test 6: the backend stopped → reading works, writing answers
+// 503 once the copy is past the stale-write age, nobody is signed out.
+func TestSessionOrg_BackendDownReadsGoOnWritesStopAfterTheStaleAge(t *testing.T) {
+	b := &soBackend{chosen: soOrgA, down: true}
+	a := newSOAuth(t, b, nil)
+
+	_, got := serveSO(t, a, coveredSession(5*time.Minute), http.MethodGet, "/page", "")
+	assert.True(t, got.ran, "a read goes on with the copy")
+
+	_, got = serveSO(t, a, coveredSession(30*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	assert.True(t, got.ran, "a write goes on with a copy within the stale-write age")
+
+	rec, got := serveSO(t, a, coveredSession(61*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	assert.False(t, got.ran)
+	require.Equal(t, http.StatusServiceUnavailable, rec.Code)
+	assert.Equal(t, ErrCodeOrgUnconfirmed, refusal(t, rec).Code)
+	assert.Equal(t, strconv.Itoa(sessionOrgRetryAfterSeconds), rec.Header().Get("Retry-After"))
+	for _, c := range rec.Result().Cookies() {
+		assert.False(t, c.MaxAge < 0, "nobody is signed out because the backend is down")
+	}
+}
+
+// Contract § 5 test 3: removed from the active organisation (nothing chosen
+// any more) → the write is refused and the choice page is named. The session
+// STANDS (no sign-in loop), with no organisation seated.
+func TestSessionOrg_NothingChosenAnyMoreAsksForTheChoiceAndKeepsTheSession(t *testing.T) {
+	b := &soBackend{chosen: ""}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(5*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	assert.False(t, got.ran)
+	require.Equal(t, http.StatusConflict, rec.Code)
+	body := refusal(t, rec)
+	assert.Equal(t, ErrCodeOrgChoiceRequired, body.Code)
+	assert.Equal(t, soChoicePage, body.ChooseURL)
+	assert.Nil(t, body.ActiveOrg)
+	p := persisted(t, a, rec)
+	assert.Empty(t, p.OrgID, "no organisation is seated, and never the first membership")
+	require.NotNil(t, p.So)
+
+	// The person comes back from the choice page without choosing: the same
+	// answer again, never a redirect.
+	rec, got = serveSO(t, a, p, http.MethodGet, "/page", "")
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"))
+}
+
+func TestSessionOrg_TheApplicationWordsTheRefusal(t *testing.T) {
+	b := &soBackend{chosen: soOrgB}
+	var seen SessionOrgRefusal
+	a := newSOAuth(t, b, func(c *Config) {
+		c.SessionOrg.Refuse = func(w http.ResponseWriter, _ *http.Request, r SessionOrgRefusal) {
+			seen = r
+			w.WriteHeader(r.Status)
+			_, _ = w.Write([]byte(`{"own":"envelope"}`))
+		}
+	})
+	rec, got := serveSO(t, a, coveredSession(5*time.Second), http.MethodPost, soPathWrite, soOrgA)
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.JSONEq(t, `{"own":"envelope"}`, rec.Body.String())
+	assert.Equal(t, ErrCodeOrgChanged, seen.Code)
+	require.NotNil(t, seen.ActiveOrg)
+	assert.Equal(t, soOrgB, seen.ActiveOrg.OrgID)
+}
+
+// A session the callback seated with no organisation (the person was sent to
+// the choice page) is asked again on its first request, never served org-less.
+func TestSessionOrg_ASessionWaitingForTheChoiceIsNeverServedOrgLess(t *testing.T) {
+	b := &soBackend{chosen: soOrgB, revision: 5}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(0)
+	p.OrgID = ""
+	_, got := serveSO(t, a, p, http.MethodGet, "/page", "")
+	require.True(t, got.ran)
+	assert.Equal(t, soOrgB, got.user.OrgID)
+
+	// A fresh process (no shared answer to reuse) while the backend is down.
+	down := &soBackend{down: true}
+	a = newSOAuth(t, down, nil)
+	rec, got := serveSO(t, a, p, http.MethodGet, "/page", "")
+	assert.False(t, got.ran, "with no organisation seated and no answer, nothing is served")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+// Contract § 5 test 8: a person the backend does not cover runs today's path.
+func TestSessionOrg_AnUncoveredSessionRunsTodaysPath(t *testing.T) {
+	b := &soBackend{chosen: soOrgB}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(0)
+	p.So = nil
+	_, got := serveSO(t, a, p, http.MethodPost, soPathWrite, "")
+	assert.True(t, got.ran, "no header check without a copy")
+	assert.Zero(t, b.calls.Load())
+	assert.Nil(t, got.user.SessionOrg)
+}
+
+func TestSessionOrg_AnAnswerWithoutTheFieldMovesTheSessionBackToTodaysPath(t *testing.T) {
+	b := &soBackend{uncovered: true}
+	a := newSOAuth(t, b, nil)
+	rec, got := serveSO(t, a, coveredSession(5*time.Second), http.MethodPost, soPathWrite, "")
+	require.True(t, got.ran)
+	assert.Nil(t, got.user.SessionOrg)
+	assert.Nil(t, persisted(t, a, rec).So)
+}
+
+func TestSessionOrg_OffJudgesNothingEvenForACookieWithACopy(t *testing.T) {
+	b := &soBackend{chosen: soOrgB}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg = SessionOrgConfig{} })
+	_, got := serveSO(t, a, coveredSession(time.Hour), http.MethodPost, soPathWrite, "")
+	assert.True(t, got.ran, "the way back: switching the option off serves as before")
+	assert.Zero(t, b.calls.Load())
+}
+
+func TestSessionOrg_ConcurrentRequestsShareOneBackendCall(t *testing.T) {
+	b := &soBackend{chosen: soOrgA, delay: 50 * time.Millisecond}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(time.Minute)
+	var wg sync.WaitGroup
+	for range 10 {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			_, got := serveSO(t, a, p, http.MethodPost, soPathWrite, soOrgA)
+			assert.True(t, got.ran)
+		}()
+	}
+	wg.Wait()
+	assert.Equal(t, int64(1), b.calls.Load(), "one sign-in's concurrent requests share one call")
+}
+
+func TestSessionOrg_AFinishedAnswerOlderThanTheWriteAgeIsNotReused(t *testing.T) {
+	var g sessionOrgFlights
+	now := time.Now()
+	calls := 0
+	fn := func() sessionOrgResult { calls++; return sessionOrgResult{outcome: reresolveApplied} }
+	clock := func() time.Time { return now }
+	g.do(context.Background(), "k", now, 2*time.Second, clock, fn)
+	g.do(context.Background(), "k", now.Add(time.Second), 2*time.Second, clock, fn)
+	assert.Equal(t, 1, calls, "an answer within the age is shared")
+	g.do(context.Background(), "k", now.Add(3*time.Second), 2*time.Second, clock, fn)
+	assert.Equal(t, 2, calls, "an answer older than the age is asked again")
+}
+
+func TestSessionOrg_UpdateSessionCannotMoveACoveredOrganisation(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	r := sessionRequest(t, a, coveredSession(0))
+	rec := httptest.NewRecorder()
+	require.NoError(t, a.UpdateSession(rec, r, func(u *User) { u.OrgID = soOrgB; u.SessionOrg = nil }))
+	p := persisted(t, a, rec)
+	assert.Equal(t, soOrgA, p.OrgID, "apps keep no switch of their own")
+	require.NotNil(t, p.So)
+
+	uncovered := coveredSession(0)
+	uncovered.So = nil
+	rec = httptest.NewRecorder()
+	require.NoError(t, a.UpdateSession(rec, sessionRequest(t, a, uncovered), func(u *User) {
+		u.SessionOrg = &SessionOrg{OrgID: soOrgB}
+	}))
+	assert.Nil(t, persisted(t, a, rec).So, "a consumer cannot make a session covered")
+}
+
+// copper-rabbit's loop: a session from the server-side password exchange has
+// a sign-in no browser knows, so it forwards no session id.
+func TestSessionOrg_AGrantMintedSessionForwardsNoSessionID(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(time.Minute)
+	p.Src = sessionSourceGrant
+	_, got := serveSO(t, a, p, http.MethodGet, "/page", "")
+	require.True(t, got.ran)
+	assert.Equal(t, int64(1), b.calls.Load())
+	assert.Empty(t, b.lastSID, "no session id for a grant-minted session")
+	assert.Nil(t, got.user.SessionOrg, "it runs today's path")
+
+	rec := httptest.NewRecorder()
+	u := &User{Sub: reresTestSub, Email: reresTestEmail, EmailVerified: true, SessionID: soSid,
+		OrgID: soOrgA, SessionOrg: &SessionOrg{OrgID: soOrgA}}
+	require.NoError(t, a.IssueSession(rec, httptest.NewRequest(http.MethodPost, "/login", nil), u, "idt"))
+	assert.Nil(t, persisted(t, a, rec).So, "IssueSession never mints a covered session")
+}
+
+func TestSessionOrg_SessionStatusNamesTheActiveOrganisation(t *testing.T) {
+	b := &soBackend{chosen: soOrgB, revision: 4}
+	a := newSOAuth(t, b, nil)
+	r := sessionRequest(t, a, coveredSession(time.Minute))
+	rec := httptest.NewRecorder()
+	a.handleSession(rec, r)
+	require.Equal(t, http.StatusOK, rec.Code)
+	var st SessionStatus
+	require.NoError(t, json.Unmarshal(rec.Body.Bytes(), &st))
+	require.NotNil(t, st.ActiveOrg)
+	assert.Equal(t, ActiveOrgStatus{OrgID: soOrgB, OrgName: soOrgNameB, Revision: 4}, *st.ActiveOrg)
+}
+
+func TestSessionOrg_AdmissionNeverFallsBackToTheFirstMembership(t *testing.T) {
+	mbs := []Membership{{OrgID: soOrgA}, {OrgID: soOrgB}}
+	u := &User{OrgID: soOrgA, Memberships: mbs, SessionOrg: &SessionOrg{OrgID: soOrgB}}
+	require.NoError(t, admitSessionOrg(u))
+	assert.Equal(t, soOrgB, u.OrgID)
+
+	u = &User{OrgID: soOrgA, Memberships: mbs, SessionOrg: &SessionOrg{OrgID: "org-elsewhere"}}
+	assert.ErrorIs(t, admitSessionOrg(u), errSessionOrgNotMember)
+
+	u = &User{OrgID: soOrgA, Memberships: mbs, SessionOrg: &SessionOrg{},
+		Landing: &Landing{Decision: LandingDecisionOrgSelection, URL: soChoicePage}}
+	require.NoError(t, admitSessionOrg(u))
+	assert.Empty(t, u.OrgID, "none chosen seats none")
+
+	u = &User{OrgID: soOrgA, Memberships: mbs, SessionOrg: &SessionOrg{}}
+	assert.ErrorIs(t, admitSessionOrg(u), errSessionOrgUnchosen, "no choice page to go to is a refusal, not a guess")
+
+	u = &User{OrgID: soOrgA, Memberships: mbs}
+	require.NoError(t, admitSessionOrg(u))
+	assert.Equal(t, soOrgA, u.OrgID, "an uncovered answer is untouched")
+}
+
+func TestConfigValidate_SessionOrgRefusals(t *testing.T) {
+	kc := newSyncKeycloak(t)
+	b := &soBackend{}
+	for name, so := range map[string]SessionOrgConfig{
+		"acting GETs not stated": {Enabled: true},
+		"relative acting GET":    {Enabled: true, ActingGETs: []string{"stream"}},
+		"write age above read":   {Enabled: true, ActingGETs: []string{}, WriteMaxAge: time.Minute, ReadMaxAge: time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			_, err := New(context.Background(), soConfig(kc, b.resolve, so))
+			require.ErrorIs(t, err, ErrInvalidConfig)
+		})
+	}
+	t.Run("no resolver", func(t *testing.T) {
+		_, err := New(context.Background(), soConfig(kc, nil, SessionOrgConfig{Enabled: true, ActingGETs: []string{}}))
+		require.ErrorIs(t, err, ErrInvalidConfig)
+	})
+	t.Run("an empty stated list is accepted", func(t *testing.T) {
+		_, err := New(context.Background(), soConfig(kc, b.resolve, SessionOrgConfig{Enabled: true, ActingGETs: []string{}}))
+		require.NoError(t, err)
+	})
+}
+
+func soConfig(kc *syncKeycloak, res UserResolver, so SessionOrgConfig) Config {
+	return Config{
+		KeycloakURL: kc.srv.URL, Realm: testRealm, ClientID: testClientID, ClientSecret: "x",
+		CallbackURL: kc.srv.URL + testCallback, SessionSecret: base64.StdEncoding.EncodeToString(bytes32()),
+		SessionTTL: syncTestTTL, UserResolver: res, InsecureCookie: true, SessionOrg: so,
+		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
+	}
+}

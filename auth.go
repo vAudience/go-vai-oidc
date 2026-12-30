@@ -31,6 +31,9 @@ type Auth struct {
 	flights revalFlights
 	// now is the clock revalidation reads; nil means time.Now. Tests set it.
 	now func() time.Time
+	// sessionOrgFlights shares the re-check of one sign-in's organisation
+	// among concurrent requests (v0.44.0). Zero value is ready.
+	sessionOrgFlights sessionOrgFlights
 }
 
 // New creates an Auth instance by performing OIDC discovery against Keycloak.
@@ -179,6 +182,17 @@ func (a *Auth) RequireSession() func(http.Handler) http.Handler {
 				return
 			}
 
+			// v0.44.0: the sign-in's organisation (Config.SessionOrg).
+			payload, verdict := a.enforceSessionOrg(w, r, payload)
+			switch verdict {
+			case sessionOrgAnswered:
+				return
+			case sessionOrgEnded:
+				a.unauthenticated(w, r)
+				return
+			case sessionOrgServe:
+			}
+
 			// v0.30.0 (go-vai-oidc#20): the payload THIS request was served with
 			// — possibly revalidated, re-resolved, with a rotated refresh token —
 			// travels on the context, so UpdateSession and AccessToken build on
@@ -226,6 +240,18 @@ func (a *Auth) OptionalSession() func(http.Handler) http.Handler {
 				// route in. A revoked session simply becomes an anonymous request,
 				// which is what OptionalSession already does with no session at all.
 				payload, err = a.maybeRevalidate(w, r, payload)
+			}
+			if err == nil {
+				// v0.44.0: a write is a write on an optional route too.
+				var verdict sessionOrgVerdict
+				payload, verdict = a.enforceSessionOrg(w, r, payload)
+				switch verdict {
+				case sessionOrgAnswered:
+					return
+				case sessionOrgEnded:
+					err = ErrSessionRevoked
+				case sessionOrgServe:
+				}
 			}
 			if err == nil {
 				ctx := contextWithUser(r.Context(), payload.toUser())
@@ -297,7 +323,7 @@ func (a *Auth) UpdateSession(w http.ResponseWriter, r *http.Request, mutate func
 	}
 	user := payload.toUser()
 	mutate(user)
-	payload.fromUser(user)
+	a.applyUserMutation(payload, user)
 	return setSessionCookie(w, payload, a.sessionKey, a.cfg.CookieName, a.cfg.CookiePath, a.cfg.secureCookie(), a.logger)
 }
 
@@ -362,7 +388,7 @@ func (a *Auth) UpdateSessionIf(w http.ResponseWriter, r *http.Request, mutate fu
 	if !mutate(user) {
 		return false, nil
 	}
-	payload.fromUser(user)
+	a.applyUserMutation(payload, user)
 	if err := setSessionCookie(w, payload, a.sessionKey, a.cfg.CookieName, a.cfg.CookiePath, a.cfg.secureCookie(), a.logger); err != nil {
 		return false, err
 	}
@@ -473,6 +499,12 @@ func (a *Auth) IssueSession(w http.ResponseWriter, r *http.Request, user *User, 
 		Aut: unixOrZero(user.AuthTime),
 	}
 	payload.fromUser(user)
+	// v0.44.0: ⛔ a session minted here is NEVER covered by the one-organisation
+	// contract. The credential exchange happened server-side, so the identity
+	// provider's sign-in it opened is one no browser cookie knows: the backend's
+	// choice page would record the choice under ANOTHER sign-in, and the next
+	// check would ask again — an endless loop. It runs today's path.
+	payload.So = nil
 	return setSessionCookie(w, payload, a.sessionKey, a.cfg.CookieName, a.cfg.CookiePath, a.cfg.secureCookie(), a.logger)
 }
 
@@ -858,6 +890,11 @@ func (a *Auth) handleLoginCallback(w http.ResponseWriter, r *http.Request, flow 
 		Aut: unixOrZero(authTime),
 	}
 	payload.fromUser(user)
+	// v0.44.0: the backend's answer about this sign-in's organisation was given
+	// just now; the copy starts its age here.
+	if payload.So != nil {
+		payload.So.At = issuedAt.UnixMilli()
+	}
 
 	// Optionally retain the access+refresh tokens so the service
 	// can later forward a valid Keycloak access token to a downstream API.
@@ -1063,6 +1100,11 @@ type SessionStatus struct {
 	// IdP, so a 200 here means "signed in as of RevalidatedAt", never "signed in
 	// as of now". Nothing in a stateless design can promise the stronger claim.
 	RevalidatedAt int64 `json:"revalidated_at,omitempty"`
+
+	// ActiveOrg is the organisation of this sign-in under Config.SessionOrg
+	// (v0.44.0), nil when the session is not covered. A page compares its
+	// revision on focus: when it moved, the page says so or reloads.
+	ActiveOrg *ActiveOrgStatus `json:"active_org,omitempty"`
 }
 
 // handleSession reports whether the browser's session is still live, running the
@@ -1084,6 +1126,19 @@ func (a *Auth) handleSession(w http.ResponseWriter, r *http.Request) {
 	if err == nil {
 		payload, err = a.maybeRevalidate(w, r, payload)
 	}
+	if err == nil {
+		// v0.44.0: a page asks here on focus whether the organisation moved.
+		// It is a GET, so the copy is brought to the read age, never judged.
+		var verdict sessionOrgVerdict
+		payload, verdict = a.enforceSessionOrg(w, r, payload)
+		switch verdict {
+		case sessionOrgAnswered:
+			return
+		case sessionOrgEnded:
+			err = ErrSessionRevoked
+		case sessionOrgServe:
+		}
+	}
 	if err != nil {
 		writeJSON(w, http.StatusUnauthorized, SessionStatus{Authenticated: false})
 		return
@@ -1094,6 +1149,7 @@ func (a *Auth) handleSession(w http.ResponseWriter, r *http.Request) {
 		Sub:           payload.Sub,
 		ExpiresAt:     payload.Exp,
 		RevalidatedAt: payload.LastValidated,
+		ActiveOrg:     activeOrgStatus(payload),
 	})
 }
 

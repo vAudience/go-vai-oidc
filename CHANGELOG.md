@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.44.0 — 2026-12-31
+
+**One sign-in, one organisation (`Config.SessionOrg`).** Opt-in, off by default. With the option off, nothing changes.
+
+- **The organisation of a session is the identity backend's answer for the sign-in.** It applies to a person
+  in several organisations who chose one on the backend's page after signing in.
+  - With `SessionOrg.Enabled`, the library tells the `UserResolver` so (`SessionOrgRequested(ctx)`).
+  - The resolver forwards the sign-in id (`User.SessionID`, the verified ID token's `sid`) and sets the new
+    `User.SessionOrg` from the answer.
+  - `User.SessionOrg == nil` means the person is not covered. That session runs today's path, with no header check.
+  - A chosen organisation is the session's `OrgID`, at login and at every re-check. An organisation picked
+    earlier does not survive a re-check, and `UpdateSession` cannot move it (a WARN is logged).
+  - When nothing is chosen, **no organisation is seated, never the first membership**:
+    - At login, the browser follows the backend's choice page.
+    - Afterwards, every request answers 409 `ORG_CHOICE_REQUIRED` with `choose_url`. The session stands, so
+      there is no sign-in loop.
+  - A chosen organisation that is not one of the memberships, or nothing chosen with no choice page to go to,
+    is a refusal.
+- **The copy has an age.**
+  - A read is served from a copy at most `ReadMaxAge` old (30 s).
+  - A write needs a copy at most `WriteMaxAge` old (2 s). A write is every method except GET, HEAD and OPTIONS,
+    plus the `ActingGETs` that the application must state (an empty list must be said).
+  - The browser must name its page's organisation in `X-Vai-Org`. A missing or different value answers
+    409 `ORG_CHANGED` with the active organisation, and the handler never runs.
+  - Concurrent requests of one sign-in share one backend call. A finished answer is reused only within the
+    age the request needs.
+- **When the backend does not answer:**
+  - Reads go on with the copy.
+  - Writes go on with a copy at most `StaleWriteMaxAge` old (60 s), then answer 503 `ORG_UNCONFIRMED` with
+    `Retry-After`.
+  - A session with no organisation seated is not served.
+  - Nobody is signed out.
+- **The application words the refusal:** `SessionOrg.Refuse(w, r, SessionOrgRefusal)` gets the status, the code,
+  the active organisation and the choice page. Without the hook, the body is JSON.
+- **The session endpoint carries `active_org`** (id, name, revision), so a page can compare the revision on focus.
+- **A session minted by `IssueSession` (a server-side password exchange) is never covered** and forwards no sign-in
+  id. Its sign-in is one no browser cookie knows, so the choice page could never record a choice for it.
+- `obolresolver` sends `session_id` only when the library enforces the contract and the token carried a `sid`.
+  It reads `active_org` as follows:
+  - absent: not covered;
+  - `null`: covered, nothing chosen;
+  - an object: the choice.
+  An object without `org_id` is an error. `ClientVersion` is `go-vai-oidc/0.44.0`.
+
 ## v0.43.0 — 2026-12-24
 
 **The email-domain gate requires a verified address by default.** ⚠️ Behaviour change for consumers that set

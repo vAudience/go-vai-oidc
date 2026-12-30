@@ -112,6 +112,14 @@ type User struct {
 	// decision so it reads as a choice rather than the omission that dropped
 	// Memberships in v0.14.0.
 	Landing *Landing `json:"landing,omitempty"`
+
+	// SessionOrg is the identity backend's answer about the organisation chosen
+	// for THIS sign-in (v0.44.0, Config.SessionOrg). Nil means the backend did
+	// not answer under that contract and the session runs as before. When it is
+	// set, OrgID is decided by it and by nothing else: UpdateSession cannot move
+	// OrgID, and an empty SessionOrg.OrgID seats no organisation at all. It is
+	// carried in the session (its revision and the age of the copy).
+	SessionOrg *SessionOrg `json:"session_org,omitempty"`
 }
 
 // Landing decisions an identity backend can express. A consumer MUST treat an
@@ -294,6 +302,10 @@ func (u *User) clone() *User {
 	if u.Landing != nil {
 		l := *u.Landing
 		c.Landing = &l
+	}
+	if u.SessionOrg != nil {
+		so := *u.SessionOrg
+		c.SessionOrg = &so
 	}
 	return &c
 }
