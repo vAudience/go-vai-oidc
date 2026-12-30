@@ -121,6 +121,23 @@ type IdentityEnsureRequest struct {
 	// as false rather than looking like a pre-v0.36.0 caller; obol treats false
 	// and absent alike (fail closed). An older obol's decoder ignores the field.
 	EmailVerified bool `json:"email_verified"`
+	// SessionID is the sign-in's id (the verified ID token's `sid`), sent ONLY
+	// when the library enforces the one-organisation contract
+	// (vaioidc.SessionOrgRequested, go-vai-oidc v0.44.0) and the token carried
+	// one. ⛔ Never a made-up value: without it the backend gives today's
+	// answer. Absent on the wire otherwise, so an older backend sees nothing new.
+	SessionID string `json:"session_id,omitempty"`
+}
+
+// IdentityEnsureActiveOrg is the backend's answer about the organisation chosen
+// for the sign-in named by session_id.
+type IdentityEnsureActiveOrg struct {
+	OrgID    string `json:"org_id"`
+	Revision int64  `json:"revision"`
+	// ChangeURL is the backend's page where the organisation is changed. It
+	// is admitted like a landing URL (absolute http/https, no credentials, the
+	// pinned hosts when configured); one that fails is dropped, never followed.
+	ChangeURL string `json:"change_url,omitempty"`
 }
 
 // IdentityEnsureMembership mirrors obol's per-membership response
@@ -157,6 +174,10 @@ type IdentityEnsureResponse struct {
 	UserID      string                     `json:"user_id"`
 	Memberships []IdentityEnsureMembership `json:"memberships"`
 	Landing     *IdentityEnsureLanding     `json:"landing"`
+	// ActiveOrg is kept RAW because absent and null mean different things:
+	// absent = the person is not covered (today's path), null = covered and
+	// nothing chosen (the backend's choice page), an object = the choice.
+	ActiveOrg json.RawMessage `json:"active_org,omitempty"`
 }
 
 // obolEnvelope wraps every obol response. We only consult Data +
@@ -222,6 +243,10 @@ func New(cfg Config) vaioidc.UserResolver {
 		if user == nil {
 			return nil, errors.New("obolresolver: user is nil")
 		}
+		sessionID := ""
+		if vaioidc.SessionOrgRequested(ctx) {
+			sessionID = user.SessionID
+		}
 		body, mErr := json.Marshal(IdentityEnsureRequest{
 			Sub:   user.Sub,
 			Email: user.Email,
@@ -230,6 +255,7 @@ func New(cfg Config) vaioidc.UserResolver {
 			Admission: vaioidc.AdmissionFromContext(ctx),
 			// The token's claim, never a default — see the field.
 			EmailVerified: user.EmailVerified,
+			SessionID:     sessionID,
 		})
 		if mErr != nil {
 			return nil, fmt.Errorf("obolresolver: marshal request: %w", mErr)
@@ -289,6 +315,14 @@ func New(cfg Config) vaioidc.UserResolver {
 		}
 
 		landing := admitLanding(inner.Landing, allowedHosts)
+		sessionOrg, soErr := decodeActiveOrg(inner.ActiveOrg, sessionID != "", allowedHosts)
+		if soErr != nil {
+			return nil, soErr
+		}
+		// The library applies the contract (vaioidc.admitSessionOrg): a chosen
+		// organisation becomes OrgID; none chosen seats none, never the first
+		// membership. Set before every return below.
+		user.SessionOrg = sessionOrg
 
 		if len(inner.Memberships) == 0 {
 			// ⚠️ A LANDING DECISION MAKES AllowEmptyMembership IRRELEVANT, AND THAT
@@ -395,7 +429,7 @@ const headerObolClientVersion = "X-Obol-Client-Version"
 // module, which cannot carry it at all. So the honest answer to "which code
 // composed this request" is a version string this file owns, and it must be
 // bumped with versions.yaml (TestClientVersionMatchesTheManifest pins it).
-const ClientVersion = "go-vai-oidc/0.43.0"
+const ClientVersion = "go-vai-oidc/0.44.0"
 
 // admitLanding turns obol's landing object into a value the callback may act
 // on, or nil.
@@ -440,21 +474,31 @@ func admitLanding(in *IdentityEnsureLanding, allowedHosts []string) *vaioidc.Lan
 	if !vaioidc.LandingDecisionRedirects(in.Decision) {
 		return out
 	}
-	u, err := url.Parse(in.LandingURL)
+	out.URL = admitURL(in.LandingURL, allowedHosts)
+	return out
+}
+
+// admitURL returns raw when it is an absolute http/https URL with a host, no
+// embedded credentials and, when hosts are pinned, a pinned host; else "".
+// One admission for every backend-supplied address a browser may be sent to.
+func admitURL(raw string, allowedHosts []string) string {
+	if raw == "" {
+		return ""
+	}
+	u, err := url.Parse(raw)
 	if err != nil {
-		return out
+		return ""
 	}
 	if u.Scheme != schemeHTTP && u.Scheme != schemeHTTPS {
-		return out
+		return ""
 	}
 	if u.Host == "" || u.User != nil {
-		return out
+		return ""
 	}
 	if len(allowedHosts) > 0 && !hostAllowed(u.Host, allowedHosts) {
-		return out
+		return ""
 	}
-	out.URL = in.LandingURL
-	return out
+	return raw
 }
 
 const (
@@ -489,4 +533,24 @@ func hostAllowed(host string, allowed []string) bool {
 		}
 	}
 	return false
+}
+
+// decodeActiveOrg reads the backend's `active_org`. It is honoured only when a
+// session id was SENT: an answer about a sign-in nobody asked about is ignored,
+// so the field can never switch on the contract by itself.
+func decodeActiveOrg(raw json.RawMessage, asked bool, allowedHosts []string) (*vaioidc.SessionOrg, error) {
+	if !asked || len(raw) == 0 {
+		return nil, nil
+	}
+	if string(bytes.TrimSpace(raw)) == "null" {
+		return &vaioidc.SessionOrg{}, nil
+	}
+	var ao IdentityEnsureActiveOrg
+	if err := json.Unmarshal(raw, &ao); err != nil {
+		return nil, fmt.Errorf("obolresolver: parse active_org: %w", err)
+	}
+	if ao.OrgID == "" {
+		return nil, errors.New("obolresolver: active_org names no org_id")
+	}
+	return &vaioidc.SessionOrg{OrgID: ao.OrgID, Revision: ao.Revision, ChangeURL: admitURL(ao.ChangeURL, allowedHosts)}, nil
 }

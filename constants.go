@@ -270,6 +270,13 @@ const (
 	// resolver-only retry after a resolver soft-fail.
 	flightKindGrant   = "grant"
 	flightKindResolve = "resolve"
+	// flightKindSessionOrg namespaces the shared re-check of a sign-in's
+	// organisation (v0.44.0).
+	flightKindSessionOrg = "session_org"
+	// logReasonSessionOrgNotMember / logReasonSessionOrgUnchosen name the two
+	// answers the one-organisation contract refuses (v0.44.0).
+	logReasonSessionOrgNotMember = "session_org_not_member"
+	logReasonSessionOrgUnchosen  = "session_org_unchosen"
 
 	// headerCacheControl / cacheControlNoStore keep the liveness endpoint out of
 	// every cache. A cached `authenticated: true` keeps a signed-out browser

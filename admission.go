@@ -72,6 +72,9 @@ func (a *Auth) identityGates(user *User) error {
 // With no UserResolver configured the identity is returned as-is.
 func (a *Auth) admitIdentity(ctx context.Context, kind Admission, user *User) (*User, error) {
 	ctx = ContextWithAdmission(ctx, kind)
+	if a.cfg.SessionOrg.Enabled {
+		ctx = ContextWithSessionOrg(ctx)
+	}
 	if gateErr := a.identityGates(user); gateErr != nil {
 		return nil, gateErr
 	}
@@ -87,6 +90,12 @@ func (a *Auth) admitIdentity(ctx context.Context, kind Admission, user *User) (*
 	}
 	if gateErr := a.identityGates(resolved); gateErr != nil {
 		return nil, errors.Join(errResolverFailsGate, gateErr)
+	}
+	// v0.44.0: an answer under the one-organisation contract decides OrgID, and
+	// one the contract does not admit is a refusal, never a fallback. Applied
+	// whatever Config says: an answer that carries it is safe only if obeyed.
+	if soErr := admitSessionOrg(resolved); soErr != nil {
+		return nil, errors.Join(errResolverNoUser, soErr)
 	}
 	return resolved, nil
 }
@@ -135,6 +144,10 @@ func AdmissionFromContext(ctx context.Context) Admission {
 // admissionReason names a refusal from admitIdentity for a log line.
 func admissionReason(err error) string {
 	switch {
+	case errors.Is(err, errSessionOrgNotMember):
+		return logReasonSessionOrgNotMember
+	case errors.Is(err, errSessionOrgUnchosen):
+		return logReasonSessionOrgUnchosen
 	case errors.Is(err, errResolverFailsGate):
 		return logReasonResolverFailsGate
 	case errors.Is(err, ErrEmailNotVerified):

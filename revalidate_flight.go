@@ -65,6 +65,10 @@ type revalShared struct {
 	outcome    reresolveOutcome
 	// resolved is the resolver's admitted answer when outcome is applied.
 	resolved *User
+	// resolvedAt is when the resolver answered (v0.44.0): a shared answer is
+	// applied by later requests, and the session-organisation copy must age
+	// from the ANSWER, not from when a request applied it.
+	resolvedAt time.Time
 }
 
 type revalCall struct {

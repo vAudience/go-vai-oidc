@@ -313,6 +313,13 @@ type Config struct {
 	// there is nothing to re-resolve — both would be inert and look configured.
 	ReresolveOnRevalidate bool
 
+	// SessionOrg (v0.44.0) turns on "one sign-in, one organisation": the
+	// organisation of a session is the identity backend's answer for the
+	// sign-in, re-checked as requests need it, and a write from a page built
+	// for another organisation is refused with 409 ORG_CHANGED. Off by default.
+	// See SessionOrgConfig and sessionorg.go.
+	SessionOrg SessionOrgConfig
+
 	// SessionSyncEnabled turns on the silent identity-reconciliation endpoint at
 	// <mount>/session/sync (v0.20.0). Default false, which is pre-v0.20.0
 	// behaviour exactly: the route exists and answers `disabled`, and no browser
@@ -559,6 +566,7 @@ func (c *Config) discoveryURL() string {
 
 // applyDefaults fills zero-value optional fields with sensible defaults.
 func (c *Config) applyDefaults() {
+	c.SessionOrg.applyDefaults()
 	if c.PostLoginRedirect == "" {
 		c.PostLoginRedirect = defaultPostLoginRedirect
 	}
@@ -738,6 +746,9 @@ func (c *Config) validate() ([]byte, error) {
 	// Validate FlowCookiePrefix (v0.41.0): a bad prefix would produce an invalid
 	// or silently dropped cookie name on every login.
 	if err := c.validateFlowCookiePrefix(); err != nil {
+		return nil, err
+	}
+	if err := c.validateSessionOrg(); err != nil {
 		return nil, err
 	}
 

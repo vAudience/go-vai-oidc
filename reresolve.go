@@ -41,6 +41,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -93,6 +94,10 @@ func (a *Auth) reresolve(ctx context.Context, path string, payload *sessionPaylo
 	// Revalidation cannot navigate, so keeping the org-less session would serve
 	// requests the login never would (several fleet services read an empty
 	// OrgID as ALL TENANTS). End it; the next login takes the person there.
+	// v0.44.0: a covered answer with memberships and nothing chosen is NOT
+	// hasNoOrg and is applied: the session stands with no organisation seated,
+	// and the session-org middleware answers ORG_CHOICE_REQUIRED until one is
+	// chosen (ending it would send the person through a sign-in loop).
 	if hasNoOrg(resolved) {
 		if _, redirects := resolved.Landing.RedirectTarget(); redirects {
 			a.logger.Info(logMsgReresolveEnded,
@@ -118,14 +123,29 @@ func (a *Auth) reresolve(ctx context.Context, path string, payload *sessionPaylo
 // slices and maps are copied, because one answer is shared by every request in
 // a revalidation flight and a handler mutating its session (UpdateSession) must
 // not write through into another request's.
-func (a *Auth) applyResolution(payload *sessionPayload, resolved *User) {
+//
+// answeredAt is when the resolver gave the answer; a covered session's copy
+// ages from it (v0.44.0).
+func (a *Auth) applyResolution(payload *sessionPayload, resolved *User, answeredAt time.Time) {
 	answer := *resolved
 	answer.Memberships = cloneMemberships(resolved.Memberships)
 	answer.Claims = maps.Clone(resolved.Claims)
 	answer.RealmRoles = slices.Clone(resolved.RealmRoles)
 
-	previousOrg := payload.OrgID
+	previousOrg, previousSid := payload.OrgID, payload.Sid
 	payload.fromUser(&answer)
+	if payload.Sid == "" {
+		// A resolver that builds a fresh User may drop SessionID; the sign-in
+		// did not change, and losing it would silently end the session-org
+		// check for this session (v0.44.0).
+		payload.Sid = previousSid
+	}
+	if answer.SessionOrg != nil {
+		// v0.44.0: the backend decides the organisation of this sign-in; an
+		// earlier pick does not survive it, and the copy is as old as the answer.
+		payload.So.At = answeredAt.UnixMilli()
+		return
+	}
 	// The one deviation from the callback: an org the person picked after
 	// login (UpdateSession) survives while it is still one of theirs. The
 	// callback resets it because a login is a fresh start; a revalidation is
@@ -157,6 +177,15 @@ func (a *Auth) revalidationIdentity(ctx context.Context, payload *sessionPayload
 		// refreshed ID token — the stored identity is the honest input.
 		return storedIdentity(payload), identitySourceSession
 	}
+	identity, source := a.refreshedIdentity(ctx, payload, fresh)
+	if payload.isGrantMinted() {
+		identity.SessionID = "" // v0.44.0: see sessionIDForResolver
+	}
+	return identity, source
+}
+
+// refreshedIdentity is revalidationIdentity's arm for a grant that happened.
+func (a *Auth) refreshedIdentity(ctx context.Context, payload *sessionPayload, fresh *oauth2.Token) (*User, string) {
 	if raw, ok := fresh.Extra(extraIDToken).(string); ok && raw != "" && a.provider.verifier != nil {
 		// VerifyIDToken is the callback's verifier and extractor, unchanged.
 		user, err := a.VerifyIDToken(ctx, raw)
@@ -188,8 +217,19 @@ func storedIdentity(p *sessionPayload) *User {
 		Name:          p.Name,
 		Claims:        maps.Clone(p.Claims),
 		RealmRoles:    slices.Clone(p.Rls),
-		SessionID:     p.Sid,
+		SessionID:     sessionIDForResolver(p),
 	}
+}
+
+// sessionIDForResolver is the sign-in id a re-resolution may forward. ⛔ A
+// grant-minted session forwards NONE (v0.44.0): its sign-in is one no browser
+// cookie knows, so an answer keyed on it could never be chosen (see
+// IssueSession).
+func sessionIDForResolver(p *sessionPayload) string {
+	if p.isGrantMinted() {
+		return ""
+	}
+	return p.Sid
 }
 
 // hasNoOrg reports whether an answer places the person in no organization.
