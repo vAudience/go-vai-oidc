@@ -118,6 +118,9 @@ const (
 	// sessionOrgRetryAfterSeconds is the Retry-After of a 503 while the backend
 	// does not answer.
 	sessionOrgRetryAfterSeconds = 5
+	// sessionOrgSoftReuse is how long a failed backend answer is reused
+	// before the backend is asked again.
+	sessionOrgSoftReuse = sessionOrgRetryAfterSeconds * time.Second
 
 	// actingGETPrefixSuffix marks an ActingGETs entry as a prefix.
 	actingGETPrefixSuffix = "/*"
@@ -236,9 +239,11 @@ func admitSessionOrg(u *User) error {
 // SessionOrg.ActingGETs. Applications test their acting routes with it.
 func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 	switch r.Method {
-	case http.MethodGet:
+	case http.MethodGet, http.MethodHead:
+		// HEAD is judged like GET: a router may serve HEAD with the GET
+		// handler, and an acting GET must not be reachable as an unjudged HEAD.
 		return a.isActingGET(r.URL.Path)
-	case http.MethodHead, http.MethodOptions:
+	case http.MethodOptions:
 		return false
 	default:
 		return true
@@ -275,8 +280,19 @@ const (
 // enforceSessionOrg brings a covered session's copy to the age the request
 // needs and judges a write against the browser's stated organisation.
 func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload *sessionPayload) (*sessionPayload, sessionOrgVerdict) {
-	if !a.cfg.SessionOrg.Enabled || payload == nil || payload.So == nil {
+	if payload == nil || payload.So == nil {
 		// Not covered: today's path, without the header check.
+		return payload, sessionOrgServe
+	}
+	if !a.cfg.SessionOrg.Enabled {
+		// The way back: the option was switched off under a covered cookie.
+		// ⛔ A session waiting for the choice holds NO organisation, and several
+		// consumers read an empty one as every tenant: it is ended, and the next
+		// sign-in seats one by today's rule. A session with one is served as is.
+		if payload.OrgID == "" {
+			clearSessionCookie(w, a.cfg.CookieName, a.cfg.CookiePath, a.cfg.secureCookie())
+			return nil, sessionOrgEnded
+		}
 		return payload, sessionOrgServe
 	}
 	write := a.SessionOrgJudgesAsWrite(r)
@@ -308,10 +324,7 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 				return payload, sessionOrgAnswered
 			}
 		case reresolveApplied:
-			a.applyResolution(payload, res.resolved)
-			if payload.So != nil {
-				payload.So.At = res.at.UnixMilli()
-			}
+			a.applyResolution(payload, res.resolved, res.at)
 			a.writeSession(w, payload)
 			if payload.So == nil {
 				// The backend moved this person back to today's path.
@@ -450,7 +463,12 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 	if c, ok := g.calls[key]; ok {
 		select {
 		case <-c.done:
-			if now.Sub(c.res.at) <= maxAge {
+			// A failed answer (the backend did not answer) is reused for the
+			// retry delay whatever the age asked: otherwise, during an outage,
+			// every request past its age would wait for the backend's timeout
+			// before going on with its copy.
+			age := now.Sub(c.res.at)
+			if age <= maxAge || (c.res.outcome == reresolveSoft && age <= sessionOrgSoftReuse) {
 				g.mu.Unlock()
 				return c.res
 			}

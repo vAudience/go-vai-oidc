@@ -139,6 +139,7 @@ func (a *Auth) revalidateAtIdP(w http.ResponseWriter, r *http.Request, payload *
 		if a.cfg.ReresolveOnRevalidate {
 			out.reresolved = true
 			out.outcome, out.resolved = a.reresolve(ctx, r.URL.Path, &leader, fresh)
+			out.resolvedAt = a.clock()
 		}
 		return out
 	})
@@ -218,7 +219,7 @@ func (a *Auth) revalidateAtIdP(w http.ResponseWriter, r *http.Request, payload *
 			a.writeSession(w, payload)
 			return payload, nil
 		case reresolveApplied:
-			a.applyResolution(payload, shared.resolved)
+			a.applyResolution(payload, shared.resolved, shared.resolvedAt)
 		}
 	}
 	payload.ResolveRetryAt = 0
@@ -263,6 +264,7 @@ func (a *Auth) retryResolution(w http.ResponseWriter, r *http.Request, payload *
 		defer cancel()
 		out := revalShared{reresolved: true}
 		out.outcome, out.resolved = a.reresolve(ctx, r.URL.Path, &leader, nil)
+		out.resolvedAt = a.clock()
 		return out
 	})
 	if shared.grantErr != nil {
@@ -281,7 +283,7 @@ func (a *Auth) retryResolution(w http.ResponseWriter, r *http.Request, payload *
 		return payload, nil
 	case reresolveApplied:
 	}
-	a.applyResolution(payload, shared.resolved)
+	a.applyResolution(payload, shared.resolved, shared.resolvedAt)
 	payload.ResolveRetryAt = 0
 	// Slide Exp to what the last IdP check allowed — exactly what a grant that
 	// had re-resolved successfully at LastValidated would have stamped — and

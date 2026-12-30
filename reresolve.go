@@ -41,6 +41,7 @@ import (
 	"log/slog"
 	"maps"
 	"slices"
+	"time"
 
 	"golang.org/x/oauth2"
 )
@@ -122,7 +123,10 @@ func (a *Auth) reresolve(ctx context.Context, path string, payload *sessionPaylo
 // slices and maps are copied, because one answer is shared by every request in
 // a revalidation flight and a handler mutating its session (UpdateSession) must
 // not write through into another request's.
-func (a *Auth) applyResolution(payload *sessionPayload, resolved *User) {
+//
+// answeredAt is when the resolver gave the answer; a covered session's copy
+// ages from it (v0.44.0).
+func (a *Auth) applyResolution(payload *sessionPayload, resolved *User, answeredAt time.Time) {
 	answer := *resolved
 	answer.Memberships = cloneMemberships(resolved.Memberships)
 	answer.Claims = maps.Clone(resolved.Claims)
@@ -132,8 +136,8 @@ func (a *Auth) applyResolution(payload *sessionPayload, resolved *User) {
 	payload.fromUser(&answer)
 	if answer.SessionOrg != nil {
 		// v0.44.0: the backend decides the organisation of this sign-in; an
-		// earlier pick does not survive it, and the copy is confirmed now.
-		payload.So.At = a.clock().UnixMilli()
+		// earlier pick does not survive it, and the copy is as old as the answer.
+		payload.So.At = answeredAt.UnixMilli()
 		return
 	}
 	// The one deviation from the callback: an org the person picked after

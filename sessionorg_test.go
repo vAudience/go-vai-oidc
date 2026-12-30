@@ -201,9 +201,10 @@ func TestSessionOrg_ActingGETsAreJudgedAsWrites(t *testing.T) {
 		r := httptest.NewRequest(http.MethodGet, path, nil)
 		assert.Equal(t, acts, a.SessionOrgJudgesAsWrite(r), path)
 	}
-	for _, m := range []string{http.MethodHead, http.MethodOptions} {
-		assert.False(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(m, soActingGET, nil)), m)
-	}
+	assert.True(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(http.MethodHead, soActingGET, nil)),
+		"HEAD on an acting route is judged like its GET")
+	assert.False(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(http.MethodHead, "/page", nil)))
+	assert.False(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(http.MethodOptions, soActingGET, nil)))
 	for _, m := range []string{http.MethodPost, http.MethodPut, http.MethodPatch, http.MethodDelete} {
 		assert.True(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(m, "/page", nil)), m)
 	}
@@ -460,4 +461,36 @@ func soConfig(kc *syncKeycloak, res UserResolver, so SessionOrgConfig) Config {
 		SessionTTL: syncTestTTL, UserResolver: res, InsecureCookie: true, SessionOrg: so,
 		Logger: slog.New(slog.NewTextHandler(io.Discard, nil)),
 	}
+}
+
+func TestSessionOrg_AFailedAnswerIsReusedForTheRetryDelay(t *testing.T) {
+	var g sessionOrgFlights
+	now := time.Now()
+	calls := 0
+	fn := func() sessionOrgResult { calls++; return sessionOrgResult{outcome: reresolveSoft} }
+	clock := func() time.Time { return now }
+	g.do(context.Background(), "k", now, 0, clock, fn)
+	g.do(context.Background(), "k", now.Add(sessionOrgSoftReuse-time.Second), 0, clock, fn)
+	assert.Equal(t, 1, calls, "an outage is not asked again on every request")
+	g.do(context.Background(), "k", now.Add(sessionOrgSoftReuse+time.Second), 0, clock, fn)
+	assert.Equal(t, 2, calls, "after the retry delay the backend is asked again")
+}
+
+func TestSessionOrg_SwitchedOffASessionWaitingForTheChoiceIsEndedNeverServedOrgLess(t *testing.T) {
+	b := &soBackend{chosen: soOrgB}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg = SessionOrgConfig{} })
+	p := coveredSession(0)
+	p.OrgID = ""
+	rec, got := serveSO(t, a, p, http.MethodGet, "/page", "")
+	assert.False(t, got.ran, "an org-less session is never served")
+	assert.Equal(t, http.StatusUnauthorized, rec.Code)
+}
+
+func TestSessionOrg_ASharedAnswerAgesFromWhenItWasGiven(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(time.Minute)
+	answered := time.Now().Add(-10 * time.Second)
+	a.applyResolution(p, &User{OrgID: soOrgA, Memberships: p.Mbs, SessionOrg: &SessionOrg{OrgID: soOrgA}}, answered)
+	assert.Equal(t, answered.UnixMilli(), p.So.At, "the copy is as old as the answer, not as the moment it was applied")
 }
