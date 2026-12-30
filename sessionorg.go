@@ -731,12 +731,18 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 		close(c.done)
 		g.mu.Unlock()
 	}()
-	// The answer is stamped with when it was ASKED: the backend's state may
+	// A real answer is stamped with when it was ASKED: the backend's state may
 	// have moved at any moment during the call, so the start is the honest
-	// bound on its age.
+	// bound on its age. A FAILED answer is stamped when it came back: it says
+	// nothing about the backend's state, and stamping it at the start would
+	// make a timed-out call too old to reuse, so during an outage every
+	// request would wait for the timeout again.
 	asked := clock()
 	res := fn()
 	res.at = asked
+	if res.outcome == reresolveSoft {
+		res.at = clock()
+	}
 	c.res = res
 	completed = true
 	return res

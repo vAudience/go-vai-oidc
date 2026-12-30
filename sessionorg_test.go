@@ -688,3 +688,46 @@ func TestSessionOrg_ABrowserGetsOnePageNotARedirect(t *testing.T) {
 	assert.Contains(t, rec.Header().Get("Content-Type"), "text/html")
 	assert.Contains(t, rec.Body.String(), soChoicePage)
 }
+
+func TestSessionOrg_AConsumerMutationCannotMoveTheCopy(t *testing.T) {
+	a := newSOAuth(t, &soBackend{chosen: soOrgA}, nil)
+	p := coveredSession(time.Second)
+	p.So.Cu = "https://id.example/app/change"
+	u := p.toUser()
+	u.OrgID = soOrgB
+	u.SessionOrg = &SessionOrg{OrgID: soOrgB, Revision: 99, ChangeURL: "https://evil.example/"}
+	a.applyUserMutation(p, u)
+	assert.Equal(t, soOrgA, p.OrgID)
+	require.NotNil(t, p.So)
+	assert.Equal(t, int64(1), p.So.Rev, "the revision written by the consumer does not stick")
+	assert.Equal(t, "https://id.example/app/change", p.So.Cu)
+}
+
+func TestSessionOrg_ASharedAnswerIsStampedWhenAsked(t *testing.T) {
+	var g sessionOrgFlights
+	asked := time.Unix(1000, 0)
+	now := asked
+	clock := func() time.Time { return now }
+	res := g.do(context.Background(), "k", asked, time.Minute, clock, func() sessionOrgResult {
+		now = asked.Add(4 * time.Second) // the backend took 4 s to answer
+		return sessionOrgResult{outcome: reresolveApplied}
+	})
+	assert.Equal(t, asked, res.at, "the answer is as old as the question")
+}
+
+func TestSessionOrg_AFailedAnswerIsStampedWhenItCameBack(t *testing.T) {
+	var g sessionOrgFlights
+	asked := time.Unix(1000, 0)
+	now := asked
+	clock := func() time.Time { return now }
+	res := g.do(context.Background(), "k", asked, time.Minute, clock, func() sessionOrgResult {
+		now = asked.Add(sessionOrgSoftReuse + time.Second) // the backend timed out
+		return sessionOrgResult{outcome: reresolveSoft}
+	})
+	assert.Equal(t, now, res.at)
+	again := g.do(context.Background(), "k", now, time.Minute, clock, func() sessionOrgResult {
+		t.Fatal("a fresh failed answer is reused, not asked again")
+		return sessionOrgResult{}
+	})
+	assert.Equal(t, reresolveSoft, again.outcome)
+}
