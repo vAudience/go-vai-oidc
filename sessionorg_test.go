@@ -50,12 +50,6 @@ type soBackend struct {
 	lastAsked bool
 }
 
-func (b *soBackend) set(f func(*soBackend)) {
-	b.mu.Lock()
-	defer b.mu.Unlock()
-	f(b)
-}
-
 func (b *soBackend) resolve(ctx context.Context, in *User) (*User, error) {
 	b.calls.Add(1)
 	if b.delay > 0 {
