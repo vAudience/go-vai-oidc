@@ -42,15 +42,20 @@ package vaioidc
 //     Retry-After. Nobody is signed out because the backend is down.
 //
 // Every session this library serves is a browser session (it is a cookie), so
-// every covered session is judged. Callers without a browser — API keys,
+// every covered session is judged. ⚠️ Only the middleware judges: a handler that
+// authorises with Auth.Session(r) on a route without RequireSession or
+// OptionalSession gets no check at all. Callers without a browser — API keys,
 // service calls, a person's bearer token — never reach this middleware.
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"html"
+	"io"
 	"log/slog"
 	"net/http"
+	"path"
 	"strconv"
 	"strings"
 	"sync"
@@ -266,6 +271,11 @@ func admitSessionOrg(u *User) error {
 // every method but GET, HEAD and OPTIONS, and the GET routes named in
 // SessionOrg.ActingGETs. Applications test their acting routes with it.
 func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
+	if isWebSocketUpgrade(r) {
+		// Every WebSocket upgrade is a write: a socket opened from a stale tab
+		// would otherwise act in the organisation that is active now.
+		return true
+	}
 	switch r.Method {
 	case http.MethodGet, http.MethodHead:
 		// HEAD is judged like GET: a router may serve HEAD with the GET
@@ -287,8 +297,11 @@ func (a *Auth) isActingGET(path string) bool {
 // "%61", …). A router that matches on the escaped form then sees another path
 // than the decoded r.URL.Path these patterns are matched against, so such a
 // request fails CLOSED: judged as a write, never exempt, never an own route.
+//
+// The same holds for a path a router CLEANS before routing ("//x", "/a/../b",
+// a trailing slash): path.Clean(p) != p is non-canonical too.
 func hasNonCanonicalPath(r *http.Request) bool {
-	return r.URL.RawPath != ""
+	return r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path
 }
 
 // matchesAnyRoute reports whether path matches one of the route patterns: an
@@ -594,7 +607,38 @@ func (a *Auth) writeSessionOrgRefusal(w http.ResponseWriter, r *http.Request, p 
 		a.cfg.SessionOrg.Refuse(w, r, body)
 		return
 	}
+	if wantsBrowser(r) {
+		writeSessionOrgPage(w, body)
+		return
+	}
 	writeJSON(w, body.Status, body)
+}
+
+// writeSessionOrgPage is the default answer to a browser navigation: ONE page
+// with the reason and a link, never a redirect (a redirect to the choice page
+// loops for a person who came back without choosing).
+func writeSessionOrgPage(w http.ResponseWriter, body SessionOrgRefusal) {
+	link := body.ChooseURL
+	if link == "" && body.ActiveOrg != nil {
+		link = body.ActiveOrg.ChangeURL
+	}
+	var b strings.Builder
+	b.WriteString("<!DOCTYPE html><html><head><meta charset=\"utf-8\"><title>")
+	b.WriteString(html.EscapeString(body.Code))
+	b.WriteString("</title></head><body><p>")
+	b.WriteString(html.EscapeString(body.Error))
+	b.WriteString("</p>")
+	if link != "" {
+		b.WriteString(`<p><a href="`)
+		b.WriteString(html.EscapeString(link))
+		b.WriteString(`">`)
+		b.WriteString(html.EscapeString(link))
+		b.WriteString("</a></p>")
+	}
+	b.WriteString("</body></html>")
+	w.Header().Set("Content-Type", "text/html; charset=utf-8")
+	w.WriteHeader(body.Status)
+	_, _ = io.WriteString(w, b.String())
 }
 
 // sessionOrgResult is one shared answer of the backend.
@@ -602,6 +646,25 @@ type sessionOrgResult struct {
 	outcome  reresolveOutcome
 	resolved *User
 	at       time.Time
+}
+
+// reusable reports whether a FINISHED answer may serve a request that needs a
+// copy at most maxAge old.
+//
+//   - A failed answer is reused for the retry delay only, whatever the age asked.
+//   - ⛔ An answer with nothing chosen is never reused: the person may be choosing
+//     right now, and serving the stale "please choose" when they come back is
+//     the loop the contract forbids.
+//   - Any other answer is reused while it is younger than maxAge.
+func (res sessionOrgResult) reusable(age, maxAge time.Duration) bool {
+	switch {
+	case res.outcome == reresolveSoft:
+		return age <= sessionOrgSoftReuse
+	case res.resolved != nil && res.resolved.SessionOrg != nil && res.resolved.OrgID == "":
+		return false
+	default:
+		return age <= maxAge
+	}
 }
 
 type sessionOrgCall struct {
@@ -640,8 +703,7 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 			// retry delay whatever the age asked: otherwise, during an outage,
 			// every request past its age would wait for the backend's timeout
 			// before going on with its copy.
-			age := now.Sub(c.res.at)
-			if age <= maxAge || (c.res.outcome == reresolveSoft && age <= sessionOrgSoftReuse) {
+			if c.res.reusable(now.Sub(c.res.at), maxAge) {
 				g.mu.Unlock()
 				return c.res
 			}
@@ -669,8 +731,12 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 		close(c.done)
 		g.mu.Unlock()
 	}()
+	// The answer is stamped with when it was ASKED: the backend's state may
+	// have moved at any moment during the call, so the start is the honest
+	// bound on its age.
+	asked := clock()
 	res := fn()
-	res.at = clock()
+	res.at = asked
 	c.res = res
 	completed = true
 	return res
@@ -681,7 +747,12 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 // writes moves it: OrgID and the copy are restored, and a consumer cannot make
 // an uncovered session covered either (v0.44.0).
 func (a *Auth) applyUserMutation(payload *sessionPayload, user *User) {
-	pinnedOrg, pinnedCopy := payload.OrgID, payload.So
+	pinnedOrg := payload.OrgID
+	var pinnedCopy *sessionOrgCopy
+	if payload.So != nil {
+		snapshot := *payload.So
+		pinnedCopy = &snapshot
+	}
 	payload.fromUser(user)
 	if pinnedCopy == nil {
 		payload.So = nil

@@ -153,7 +153,7 @@ func TestSessionOrg_AnOldCopyIsReCheckedWithTheSignInIDAndTheChoiceWins(t *testi
 	assert.InDelta(t, time.Now().UnixMilli(), p.So.At, 5000, "the copy is confirmed now")
 }
 
-// Contract § 5 test 1: switch in the backend; the old tab sends → 409 and the
+// switch in the backend; the old tab sends → 409 and the
 // handler (the write) never runs.
 func TestSessionOrg_AStaleTabsWriteIsRefusedAndNothingRuns(t *testing.T) {
 	b := &soBackend{chosen: soOrgB, revision: 2}
@@ -207,7 +207,7 @@ func TestSessionOrg_ActingGETsAreJudgedAsWrites(t *testing.T) {
 	assert.Equal(t, http.StatusConflict, rec.Code)
 }
 
-// Contract § 5 test 6: the backend stopped → reading works, writing answers
+// the backend stopped → reading works, writing answers
 // 503 once the copy is past the stale-write age, nobody is signed out.
 func TestSessionOrg_BackendDownReadsGoOnWritesStopAfterTheStaleAge(t *testing.T) {
 	b := &soBackend{chosen: soOrgA, down: true}
@@ -229,7 +229,7 @@ func TestSessionOrg_BackendDownReadsGoOnWritesStopAfterTheStaleAge(t *testing.T)
 	}
 }
 
-// Contract § 5 test 3: removed from the active organisation (nothing chosen
+// removed from the active organisation (nothing chosen
 // any more) → the write is refused and the choice page is named. The session
 // STANDS (no sign-in loop), with no organisation seated.
 func TestSessionOrg_NothingChosenAnyMoreAsksForTheChoiceAndKeepsTheSession(t *testing.T) {
@@ -292,7 +292,7 @@ func TestSessionOrg_ASessionWaitingForTheChoiceIsNeverServedOrgLess(t *testing.T
 	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
 }
 
-// Contract § 5 test 8: a person the backend does not cover runs today's path.
+// a person the backend does not cover runs today's path.
 func TestSessionOrg_AnUncoveredSessionRunsTodaysPath(t *testing.T) {
 	b := &soBackend{chosen: soOrgB}
 	a := newSOAuth(t, b, nil)
@@ -610,4 +610,81 @@ func TestSessionOrg_TheChangePageTravelsWithTheCopy(t *testing.T) {
 	p.fromUser(&User{OrgID: soOrgA, Memberships: p.Mbs, SessionOrg: &SessionOrg{OrgID: soOrgA, Revision: 3, ChangeURL: change}})
 	assert.Equal(t, change, p.toUser().SessionOrg.ChangeURL)
 	assert.Equal(t, change, activeOrgStatus(p).ChangeURL)
+}
+
+func TestSessionOrg_APleaseChooseAnswerIsNeverReused(t *testing.T) {
+	b := &soBackend{chosen: ""}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(5 * time.Second)
+	p.OrgID = ""
+	rec, _ := serveSO(t, a, p, http.MethodGet, "/page", "")
+	require.Equal(t, http.StatusConflict, rec.Code)
+
+	b.mu.Lock()
+	b.chosen = soOrgB
+	b.mu.Unlock()
+	_, got := serveSO(t, a, p, http.MethodGet, "/page", "")
+	require.True(t, got.ran, "after the choice the next request is served at once")
+	assert.Equal(t, soOrgB, got.user.OrgID)
+	assert.Equal(t, int64(2), b.calls.Load())
+}
+
+func TestSessionOrg_ReuseRules(t *testing.T) {
+	soft := sessionOrgResult{outcome: reresolveSoft}
+	assert.True(t, soft.reusable(sessionOrgSoftReuse, time.Minute))
+	assert.False(t, soft.reusable(sessionOrgSoftReuse+time.Second, time.Minute),
+		"a failed answer is reused for the retry delay only, not for the read age")
+	choose := sessionOrgResult{outcome: reresolveApplied, resolved: &User{SessionOrg: &SessionOrg{}}}
+	assert.False(t, choose.reusable(0, time.Minute))
+	chosen := sessionOrgResult{outcome: reresolveApplied, resolved: &User{OrgID: soOrgA, SessionOrg: &SessionOrg{OrgID: soOrgA}}}
+	assert.True(t, chosen.reusable(time.Second, 2*time.Second))
+	assert.False(t, chosen.reusable(3*time.Second, 2*time.Second))
+}
+
+func TestSessionOrg_CleanedPathsFailClosed(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg.ExemptPaths = []string{"/assets/*"} })
+	for _, p := range []string{"/stream/start/", "//stream/start", "/a/./b"} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.URL.Path = p
+		assert.True(t, a.SessionOrgJudgesAsWrite(r), p)
+	}
+	r := httptest.NewRequest(http.MethodPost, "/", nil)
+	r.URL.Path = "/assets/../items"
+	assert.False(t, a.sessionOrgExemptPath(r), "a path the router cleans is never exempt")
+}
+
+func TestSessionOrg_EveryWebSocketUpgradeIsAWrite(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Set("Connection", "Upgrade")
+	assert.True(t, a.SessionOrgJudgesAsWrite(r), "an unlisted upgrade is judged too")
+}
+
+func TestSessionOrg_AResolverDroppingTheSessionIDKeepsTheSignIn(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(time.Minute)
+	a.applyResolution(p, &User{OrgID: soOrgA, Memberships: p.Mbs, SessionOrg: &SessionOrg{OrgID: soOrgA}}, time.Now())
+	assert.Equal(t, soSid, p.Sid)
+}
+
+func TestSessionOrg_ABrowserGetsOnePageNotARedirect(t *testing.T) {
+	b := &soBackend{chosen: ""}
+	a := newSOAuth(t, b, nil)
+	got := &soServed{}
+	h := a.RequireSession()(http.HandlerFunc(func(http.ResponseWriter, *http.Request) { got.ran = true }))
+	p := coveredSession(5 * time.Second)
+	p.OrgID = ""
+	r := sessionRequest(t, a, p)
+	r.Header.Set("Accept", "text/html")
+	rec := httptest.NewRecorder()
+	h.ServeHTTP(rec, r)
+	assert.False(t, got.ran)
+	assert.Equal(t, http.StatusConflict, rec.Code)
+	assert.Empty(t, rec.Header().Get("Location"))
+	assert.Contains(t, rec.Header().Get("Content-Type"), "text/html")
+	assert.Contains(t, rec.Body.String(), soChoicePage)
 }

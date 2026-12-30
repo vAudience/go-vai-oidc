@@ -132,8 +132,14 @@ func (a *Auth) applyResolution(payload *sessionPayload, resolved *User, answered
 	answer.Claims = maps.Clone(resolved.Claims)
 	answer.RealmRoles = slices.Clone(resolved.RealmRoles)
 
-	previousOrg := payload.OrgID
+	previousOrg, previousSid := payload.OrgID, payload.Sid
 	payload.fromUser(&answer)
+	if payload.Sid == "" {
+		// A resolver that builds a fresh User may drop SessionID; the sign-in
+		// did not change, and losing it would silently end the session-org
+		// check for this session (v0.44.0).
+		payload.Sid = previousSid
+	}
 	if answer.SessionOrg != nil {
 		// v0.44.0: the backend decides the organisation of this sign-in; an
 		// earlier pick does not survive it, and the copy is as old as the answer.
