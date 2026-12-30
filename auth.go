@@ -184,17 +184,15 @@ func (a *Auth) RequireSession() func(http.Handler) http.Handler {
 
 			// v0.44.0: the sign-in's organisation (Config.SessionOrg). The
 			// library's own routes and ExemptPaths are never judged.
-			if !a.sessionOrgExempt(r) {
-				var verdict sessionOrgVerdict
-				payload, verdict = a.enforceSessionOrg(w, r, payload, false)
-				switch verdict {
-				case sessionOrgAnswered:
-					return
-				case sessionOrgEnded, sessionOrgAnonymous:
-					a.unauthenticated(w, r)
-					return
-				case sessionOrgServe:
-				}
+			var verdict sessionOrgVerdict
+			payload, verdict = a.judgeSessionOrg(w, r, payload, false)
+			switch verdict {
+			case sessionOrgAnswered:
+				return
+			case sessionOrgEnded, sessionOrgAnonymous:
+				a.unauthenticated(w, r)
+				return
+			case sessionOrgServe:
 			}
 
 			// v0.30.0 (go-vai-oidc#20): the payload THIS request was served with
@@ -245,11 +243,11 @@ func (a *Auth) OptionalSession() func(http.Handler) http.Handler {
 				// which is what OptionalSession already does with no session at all.
 				payload, err = a.maybeRevalidate(w, r, payload)
 			}
-			if err == nil && !a.sessionOrgExempt(r) {
+			if err == nil {
 				// v0.44.0: a write is a write on an optional route too; a read
 				// that cannot be given an organisation is served as anonymous.
 				var verdict sessionOrgVerdict
-				payload, verdict = a.enforceSessionOrg(w, r, payload, true)
+				payload, verdict = a.judgeSessionOrg(w, r, payload, true)
 				switch verdict {
 				case sessionOrgAnswered:
 					return

@@ -270,7 +270,7 @@ func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 	case http.MethodGet, http.MethodHead:
 		// HEAD is judged like GET: a router may serve HEAD with the GET
 		// handler, and an acting GET must not be reachable as an unjudged HEAD.
-		return a.isActingGET(r.URL.Path)
+		return hasEncodedSlash(r) || a.isActingGET(r.URL.Path)
 	case http.MethodOptions:
 		return false
 	default:
@@ -280,6 +280,14 @@ func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 
 func (a *Auth) isActingGET(path string) bool {
 	return matchesAnyRoute(path, a.cfg.SessionOrg.ActingGETs)
+}
+
+// hasEncodedSlash reports whether the request path carries an encoded "/"
+// ("%2F"). A router that matches on the escaped path then sees other segments
+// than the decoded r.URL.Path these patterns are matched against, so such a
+// request fails CLOSED: judged as a write, never exempt.
+func hasEncodedSlash(r *http.Request) bool {
+	return strings.Contains(strings.ToLower(r.URL.RawPath), "%2f")
 }
 
 // matchesAnyRoute reports whether path matches one of the route patterns: an
@@ -461,10 +469,12 @@ func headerHasToken(v, token string) bool {
 	return false
 }
 
-// sessionOrgExempt reports whether the middleware must not judge r: the
-// library's own routes under the mount LoginPath names, and ExemptPaths.
-func (a *Auth) sessionOrgExempt(r *http.Request) bool {
-	if !a.cfg.SessionOrg.Enabled {
+// sessionOrgOwnRoute reports whether r is one of the library's own routes
+// under the mount LoginPath names. Their handlers read the cookie themselves
+// and never the context user, so they are never judged (sign-out must work
+// for a session that still has to choose).
+func (a *Auth) sessionOrgOwnRoute(r *http.Request) bool {
+	if !a.cfg.SessionOrg.Enabled || hasEncodedSlash(r) {
 		return false
 	}
 	if mount, ok := strings.CutSuffix(a.cfg.LoginPath, pathLogin); ok {
@@ -474,7 +484,45 @@ func (a *Auth) sessionOrgExempt(r *http.Request) bool {
 			}
 		}
 	}
+	return false
+}
+
+// sessionOrgExemptPath reports whether r is on the application's ExemptPaths:
+// neither freshness nor the header is judged there. ⛔ An org-less covered
+// session is still never put on the context (see exemptVerdict).
+func (a *Auth) sessionOrgExemptPath(r *http.Request) bool {
+	if !a.cfg.SessionOrg.Enabled || hasEncodedSlash(r) {
+		return false
+	}
 	return matchesAnyRoute(r.URL.Path, a.cfg.SessionOrg.ExemptPaths)
+}
+
+// exemptVerdict is the verdict on an ExemptPaths route: served as is, except
+// a covered session with no organisation seated, which is served anonymous
+// (optional) or answered ORG_CHOICE_REQUIRED — never handed to a handler that
+// may read an empty organisation as every tenant.
+func (a *Auth) exemptVerdict(w http.ResponseWriter, r *http.Request, payload *sessionPayload, optional bool) (*sessionPayload, sessionOrgVerdict) {
+	if payload == nil || payload.So == nil || payload.OrgID != "" {
+		return payload, sessionOrgServe
+	}
+	if optional {
+		return nil, sessionOrgAnonymous
+	}
+	a.refuseSessionOrgChoice(w, r, payload, "")
+	return payload, sessionOrgAnswered
+}
+
+// judgeSessionOrg is the middleware's one entry: own routes pass, exempt
+// paths get exemptVerdict, everything else enforceSessionOrg.
+func (a *Auth) judgeSessionOrg(w http.ResponseWriter, r *http.Request, payload *sessionPayload, optional bool) (*sessionPayload, sessionOrgVerdict) {
+	switch {
+	case a.sessionOrgOwnRoute(r):
+		return payload, sessionOrgServe
+	case a.sessionOrgExemptPath(r):
+		return a.exemptVerdict(w, r, payload, optional)
+	default:
+		return a.enforceSessionOrg(w, r, payload, optional)
+	}
 }
 
 // SessionOrgRefusal is a refused request: the default JSON body, and what

@@ -544,13 +544,32 @@ func TestSessionOrg_AWebSocketUpgradeMayStateTheOrganisationInTheQuery(t *testin
 func TestSessionOrg_SignOutAndExemptPathsAreNeverJudged(t *testing.T) {
 	b := &soBackend{chosen: ""}
 	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg.ExemptPaths = []string{"/assets/*"} })
-	p := coveredSession(0)
-	p.OrgID = ""
+
+	// A session with an organisation: neither route judges the header.
 	for _, path := range []string{"/auth/logout", "/assets/app.js"} {
-		_, got := serveSO(t, a, p, http.MethodPost, path, "")
+		_, got := serveSO(t, a, coveredSession(time.Hour), http.MethodPost, path, "")
 		assert.True(t, got.ran, path)
 	}
+
+	// A session that must still choose: sign-out works...
+	p := coveredSession(0)
+	p.OrgID = ""
+	_, got := serveSO(t, a, p, http.MethodPost, "/auth/logout", "")
+	assert.True(t, got.ran, "sign-out works for a session that has to choose")
+	// ...but an application's exempt route is never handed the org-less session.
+	rec, got := serveSO(t, a, p, http.MethodGet, "/assets/app.js", "")
+	assert.False(t, got.ran)
+	assert.Equal(t, ErrCodeOrgChoiceRequired, refusal(t, rec).Code)
 	assert.Zero(t, b.calls.Load(), "an exempt route does not even ask")
+}
+
+func TestSessionOrg_AnEncodedSlashFailsClosed(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, func(c *Config) { c.SessionOrg.ExemptPaths = []string{"/assets/*"} })
+	r := httptest.NewRequest(http.MethodGet, "/page%2Fx", nil)
+	assert.True(t, a.SessionOrgJudgesAsWrite(r), "an encoded slash is judged as a write")
+	r = httptest.NewRequest(http.MethodGet, "/assets%2F..%2Fapi/x", nil)
+	assert.False(t, a.sessionOrgExemptPath(r), "and is never exempt")
 }
 
 func TestSessionOrg_AnOptionalReadWithoutAnOrganisationIsServedAnonymous(t *testing.T) {
