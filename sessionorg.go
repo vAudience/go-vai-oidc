@@ -478,11 +478,14 @@ func (a *Auth) statedOrg(r *http.Request) (string, bool) {
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
-	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
-		return false
-	}
-	for _, v := range r.Header.Values("Connection") {
-		if headerHasToken(v, "upgrade") {
+	return headerValuesHaveToken(r.Header.Values("Upgrade"), "websocket") &&
+		headerValuesHaveToken(r.Header.Values("Connection"), "upgrade")
+}
+
+// headerValuesHaveToken reads every line of a list-valued header as tokens.
+func headerValuesHaveToken(lines []string, token string) bool {
+	for _, v := range lines {
+		if headerHasToken(v, token) {
 			return true
 		}
 	}
@@ -857,10 +860,15 @@ func (a *Auth) applyUserMutation(payload *sessionPayload, user *User) {
 }
 
 // refuseUnseatedSession is the accessors' floor: a covered session with no
-// organisation seated is never handed out (ErrSessionOrgPending).
+// organisation seated is never handed out. With the option on it must choose
+// (ErrSessionOrgPending); with the option off nothing can seat one, so it is
+// ended, exactly as the middleware ends it (ErrSessionRevoked).
 func (a *Auth) refuseUnseatedSession(p *sessionPayload) error {
-	if a.cfg.SessionOrg.Enabled && p != nil && p.So != nil && p.OrgID == "" {
+	if p == nil || p.So == nil || p.OrgID != "" {
+		return nil
+	}
+	if a.cfg.SessionOrg.Enabled {
 		return ErrSessionOrgPending
 	}
-	return nil
+	return ErrSessionRevoked
 }

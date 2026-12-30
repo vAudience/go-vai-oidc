@@ -838,3 +838,36 @@ func TestSessionOrg_AConsumerCannotDropTheSignInsSid(t *testing.T) {
 	a.applyUserMutation(p, u)
 	assert.Equal(t, soSid, p.Sid)
 }
+
+func TestSessionOrg_AccessorsEndAnUnseatedSessionWhenTheOptionIsOff(t *testing.T) {
+	a := newSOAuth(t, &soBackend{}, func(c *Config) { c.SessionOrg.Enabled = false })
+	p := coveredSession(0)
+	p.OrgID = ""
+	_, err := a.Session(sessionRequest(t, a, p))
+	assert.ErrorIs(t, err, ErrSessionRevoked)
+}
+
+func TestSessionOrg_UpdateSessionRefusesASessionThatMustChoose(t *testing.T) {
+	a := newSOAuth(t, &soBackend{}, nil)
+	p := coveredSession(0)
+	p.OrgID = ""
+	ran := false
+	err := a.UpdateSession(httptest.NewRecorder(), sessionRequest(t, a, p), func(*User) { ran = true })
+	assert.ErrorIs(t, err, ErrSessionOrgPending)
+	assert.False(t, ran)
+	_, err = a.UpdateSessionIf(httptest.NewRecorder(), sessionRequest(t, a, p), func(*User) bool { ran = true; return true })
+	assert.ErrorIs(t, err, ErrSessionOrgPending)
+	assert.False(t, ran)
+}
+
+func TestSessionOrg_UpgradeIsReadAsTokens(t *testing.T) {
+	for name, set := range map[string]func(http.Header){
+		"comma list":  func(h http.Header) { h.Set("Upgrade", "h2c, websocket") },
+		"second line": func(h http.Header) { h.Add("Upgrade", "h2c"); h.Add("Upgrade", "websocket") },
+	} {
+		r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+		set(r.Header)
+		r.Header.Set("Connection", "Upgrade")
+		assert.True(t, isWebSocketUpgrade(r), name)
+	}
+}

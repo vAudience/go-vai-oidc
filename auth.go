@@ -327,6 +327,9 @@ func (a *Auth) UpdateSession(w http.ResponseWriter, r *http.Request, mutate func
 	if err != nil {
 		return err
 	}
+	if err := a.refuseUnseatedSession(payload); err != nil {
+		return err
+	}
 	user := payload.toUser()
 	mutate(user)
 	a.applyUserMutation(payload, user)
@@ -391,6 +394,9 @@ func (a *Auth) UpdateSessionIf(w http.ResponseWriter, r *http.Request, mutate fu
 	}
 	payload, err := a.currentSession(r)
 	if err != nil {
+		return false, err
+	}
+	if err := a.refuseUnseatedSession(payload); err != nil {
 		return false, err
 	}
 	user := payload.toUser().clone()
