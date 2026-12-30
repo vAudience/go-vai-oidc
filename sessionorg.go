@@ -237,6 +237,11 @@ func (c *Config) validateSessionOrg() error {
 			if strings.Contains(p, "{}") {
 				return fmt.Errorf("SessionOrg.%s entry %q has an unnamed placeholder: %w", list.name, p, ErrInvalidConfig)
 			}
+			if strings.Contains(p, "{$}") || strings.Contains(p, "...}") {
+				// net/http's "{$}" and "{name...}" mean other things than this
+				// matcher's one-segment placeholder: refused, never misread.
+				return fmt.Errorf("SessionOrg.%s entry %q uses {$} or {name...}, which these patterns do not support (use an exact path or /prefix/*): %w", list.name, p, ErrInvalidConfig)
+			}
 		}
 	}
 	if c.SessionOrg.WriteMaxAge > c.SessionOrg.ReadMaxAge {
@@ -404,7 +409,7 @@ func (a *Auth) enforceSessionOrg(w http.ResponseWriter, r *http.Request, payload
 			// The backend did not answer. Reads go on with the copy; a write
 			// goes on only while the copy is young enough; a session with no
 			// organisation seated cannot be served at all.
-			if payload.OrgID == "" || (write && age > a.cfg.SessionOrg.StaleWriteMaxAge) {
+			if payload.OrgID == "" || (write && (res.cancelled || age > a.cfg.SessionOrg.StaleWriteMaxAge)) {
 				if anonymous {
 					notePendingSessionOrg(r, unconfirmedRefusal(payload))
 					return nil, sessionOrgAnonymous
@@ -473,8 +478,15 @@ func (a *Auth) statedOrg(r *http.Request) (string, bool) {
 }
 
 func isWebSocketUpgrade(r *http.Request) bool {
-	return strings.EqualFold(r.Header.Get("Upgrade"), "websocket") &&
-		headerHasToken(r.Header.Get("Connection"), "upgrade")
+	if !strings.EqualFold(r.Header.Get("Upgrade"), "websocket") {
+		return false
+	}
+	for _, v := range r.Header.Values("Connection") {
+		if headerHasToken(v, "upgrade") {
+			return true
+		}
+	}
+	return false
 }
 
 func headerHasToken(v, token string) bool {
@@ -704,6 +716,9 @@ type sessionOrgResult struct {
 	outcome  reresolveOutcome
 	resolved *User
 	at       time.Time
+	// cancelled: THIS request stopped waiting (its context ended). That says
+	// nothing about the backend, and a write is never let through on it.
+	cancelled bool
 }
 
 // reusable reports whether a FINISHED answer may serve a request that needs a
@@ -769,9 +784,17 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 			g.mu.Unlock()
 			select {
 			case <-c.done:
+				// A call asked long before THIS request arrived may answer
+				// with a state older than this request may use (a write needs
+				// a copy at most WriteMaxAge old): ask again. A failed answer
+				// is taken as it is, and a call asked after this request
+				// arrived is always young enough, so this ends.
+				if c.res.outcome != reresolveSoft && now.Sub(c.res.at) > maxAge {
+					return g.do(ctx, key, now, maxAge, clock, fn)
+				}
 				return c.res
 			case <-ctx.Done():
-				return sessionOrgResult{outcome: reresolveSoft, at: now}
+				return sessionOrgResult{outcome: reresolveSoft, at: now, cancelled: true}
 			}
 		}
 	}
@@ -811,7 +834,7 @@ func (g *sessionOrgFlights) do(ctx context.Context, key string, now time.Time, m
 // writes moves it: OrgID and the copy are restored, and a consumer cannot make
 // an uncovered session covered either (v0.44.0).
 func (a *Auth) applyUserMutation(payload *sessionPayload, user *User) {
-	pinnedOrg := payload.OrgID
+	pinnedOrg, pinnedSid := payload.OrgID, payload.Sid
 	var pinnedCopy *sessionOrgCopy
 	if payload.So != nil {
 		snapshot := *payload.So
@@ -830,4 +853,14 @@ func (a *Auth) applyUserMutation(payload *sessionPayload, user *User) {
 	}
 	payload.OrgID = pinnedOrg
 	payload.So = pinnedCopy
+	payload.Sid = pinnedSid
+}
+
+// refuseUnseatedSession is the accessors' floor: a covered session with no
+// organisation seated is never handed out (ErrSessionOrgPending).
+func (a *Auth) refuseUnseatedSession(p *sessionPayload) error {
+	if a.cfg.SessionOrg.Enabled && p != nil && p.So != nil && p.OrgID == "" {
+		return ErrSessionOrgPending
+	}
+	return nil
 }

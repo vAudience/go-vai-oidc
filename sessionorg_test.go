@@ -742,3 +742,99 @@ func TestSessionOrg_AFailedAnswerIsStampedWhenItCameBack(t *testing.T) {
 	})
 	assert.Equal(t, reresolveSoft, again.outcome)
 }
+
+func TestSessionOrg_AJoinerReAsksWhenTheSharedAnswerIsTooOld(t *testing.T) {
+	var g sessionOrgFlights
+	t0 := time.Unix(1000, 0)
+	release := make(chan struct{})
+	started := make(chan struct{})
+	var calls atomic.Int64
+	clock := func() time.Time { return t0 }
+	go g.do(context.Background(), "k", t0, time.Minute, clock, func() sessionOrgResult {
+		calls.Add(1)
+		close(started)
+		<-release
+		return sessionOrgResult{outcome: reresolveApplied}
+	})
+	<-started
+	done := make(chan sessionOrgResult)
+	arrived := t0.Add(10 * time.Second) // a write arriving 10 s after the call was asked
+	go func() {
+		done <- g.do(context.Background(), "k", arrived, 2*time.Second, func() time.Time { return arrived }, func() sessionOrgResult {
+			calls.Add(1)
+			return sessionOrgResult{outcome: reresolveApplied}
+		})
+	}()
+	time.Sleep(20 * time.Millisecond) // let the write join the call in flight
+	close(release)
+	res := <-done
+	assert.Equal(t, int64(2), calls.Load(), "the write asked again instead of taking a 10 s old answer")
+	assert.Equal(t, arrived, res.at)
+}
+
+func TestSessionOrg_ACancelledWaiterIsMarked(t *testing.T) {
+	var g sessionOrgFlights
+	release := make(chan struct{})
+	started := make(chan struct{})
+	go g.do(context.Background(), "k", time.Now(), time.Minute, time.Now, func() sessionOrgResult {
+		close(started)
+		<-release
+		return sessionOrgResult{outcome: reresolveApplied}
+	})
+	<-started
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	res := g.do(ctx, "k", time.Now(), time.Minute, time.Now, func() sessionOrgResult { return sessionOrgResult{} })
+	close(release)
+	assert.True(t, res.cancelled)
+	assert.Equal(t, reresolveSoft, res.outcome)
+}
+
+func TestSessionOrg_APendingSessionWithTheBackendDownNeverWrites(t *testing.T) {
+	b := &soBackend{down: true}
+	a := newSOAuth(t, b, nil)
+	p := coveredSession(time.Hour)
+	p.OrgID = ""
+	rec, got := serveSO(t, a, p, http.MethodPost, "/items", soOrgA)
+	assert.False(t, got.ran, "the client's header is compared, never seated")
+	assert.Equal(t, http.StatusServiceUnavailable, rec.Code)
+}
+
+func TestSessionOrg_TheAccessorsRefuseASessionThatMustChoose(t *testing.T) {
+	a := newSOAuth(t, &soBackend{}, func(c *Config) { c.RetainTokens = true })
+	p := coveredSession(0)
+	p.OrgID = ""
+	r := sessionRequest(t, a, p) // no middleware on this route
+	_, err := a.Session(r)
+	assert.ErrorIs(t, err, ErrSessionOrgPending)
+	_, err = a.AccessToken(httptest.NewRecorder(), r)
+	assert.ErrorIs(t, err, ErrSessionOrgPending)
+
+	u, err := a.Session(sessionRequest(t, a, coveredSession(0)))
+	require.NoError(t, err)
+	assert.Equal(t, soOrgA, u.OrgID)
+}
+
+func TestSessionOrg_MuxSpellingsAreRefused(t *testing.T) {
+	for _, p := range []string{"/x/{$}", "/files/{path...}"} {
+		c := Config{UserResolver: (&soBackend{}).resolve, SessionOrg: SessionOrgConfig{Enabled: true, ActingGETs: []string{p}}}
+		assert.ErrorIs(t, c.validateSessionOrg(), ErrInvalidConfig, p)
+	}
+}
+
+func TestSessionOrg_AnUpgradeNamedOnASecondConnectionLineIsSeen(t *testing.T) {
+	r := httptest.NewRequest(http.MethodGet, "/ws", nil)
+	r.Header.Set("Upgrade", "websocket")
+	r.Header.Add("Connection", "keep-alive")
+	r.Header.Add("Connection", "Upgrade")
+	assert.True(t, isWebSocketUpgrade(r))
+}
+
+func TestSessionOrg_AConsumerCannotDropTheSignInsSid(t *testing.T) {
+	a := newSOAuth(t, &soBackend{chosen: soOrgA}, nil)
+	p := coveredSession(time.Second)
+	u := p.toUser()
+	u.SessionID = ""
+	a.applyUserMutation(p, u)
+	assert.Equal(t, soSid, p.Sid)
+}

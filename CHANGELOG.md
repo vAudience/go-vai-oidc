@@ -51,6 +51,24 @@
   answer (ORG_UNCONFIRMED), the application can tell that from "no session". The person is signed in, so a
   client that sends "no session" to sign-in must answer with its own one page or refusal instead, or it loops
   through the choice page.
+- **`ErrSessionOrgPending`:** `Session(r)` and `AccessToken` on a route WITHOUT the middleware refuse a covered
+  session that has no organisation seated, instead of handing out an empty organisation. ⚠️ Before switching
+  SessionOrg on, check every route that reads the session without RequireSession/OptionalSession.
+- **Freshness of a shared answer:** a request that joins an answer already being fetched asks again when that
+  answer was asked more than its own allowed age before the request arrived, so a write is never judged on a
+  copy older than `WriteMaxAge`. Answers (here and on revalidation) are stamped when they were asked.
+- **Smaller:**
+  - a waiter whose own request was cancelled never lets a write through;
+  - a consumer's `UpdateSession` cannot drop the sign-in's session id;
+  - WebSocket detection reads every `Connection` line;
+  - `{$}` and `{name...}` (net/http spellings with another meaning) are refused in the patterns.
+- **Known limits, stated:**
+  - Sessions issued before the switch is turned on are judged only after a new sign-in or a revalidation that
+    re-asks the backend.
+  - The patterns are matched against the request path. A router that rewrites its routing path in other ways
+    (for example by stripping an extension) can disagree with them.
+  - With `LoginPath` at the root (`/login`), the library's own `/logout`, `/session` and `/session/sync` are
+    the exempt own routes; an application must not mount its own routes there.
 - **`change_url`:** the backend's page where the organisation is changed. It is admitted like a landing URL,
   carried in the copy (`SessionOrg.ChangeURL`) and returned in `active_org` and in every refusal.
 - **The application words the refusal:** `SessionOrg.Refuse(w, r, SessionOrgRefusal)` gets the status, the code,

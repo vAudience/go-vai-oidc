@@ -26,6 +26,14 @@ var (
 
 	// ErrNoSession indicates no session cookie was present on the request.
 	ErrNoSession = errors.New("vai-oidc: no session cookie present")
+
+	// ErrSessionOrgPending (v0.44.0): Session or AccessToken was asked for a
+	// session the SessionOrg contract covers but that has no organisation
+	// seated (it must choose first). The middleware never serves such a
+	// session to a handler; an accessor on a route WITHOUT the middleware
+	// refuses it instead of handing out an empty organisation. The person is
+	// signed in: answer with the choice, never with sign-in.
+	ErrSessionOrgPending = errors.New("vai-oidc: the session has to choose an organisation first")
 )
 
 // OIDC flow errors — logged internally by handlers; handlers redirect gracefully.

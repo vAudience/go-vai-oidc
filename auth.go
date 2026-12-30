@@ -365,6 +365,9 @@ func (a *Auth) Session(r *http.Request) (*User, error) {
 	if err != nil {
 		return nil, err
 	}
+	if err := a.refuseUnseatedSession(payload); err != nil {
+		return nil, err
+	}
 	return payload.toUser().clone(), nil
 }
 
@@ -544,6 +547,9 @@ func (a *Auth) AccessToken(w http.ResponseWriter, r *http.Request) (string, erro
 	// carried — the middleware may have rotated the refresh token already.
 	payload, err := a.currentSession(r)
 	if err != nil {
+		return "", err
+	}
+	if err := a.refuseUnseatedSession(payload); err != nil {
 		return "", err
 	}
 	if payload.AccessToken == "" {
