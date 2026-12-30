@@ -570,6 +570,13 @@ func TestSessionOrg_AnEncodedSlashFailsClosed(t *testing.T) {
 	assert.True(t, a.SessionOrgJudgesAsWrite(r), "an encoded slash is judged as a write")
 	r = httptest.NewRequest(http.MethodGet, "/assets%2F..%2Fapi/x", nil)
 	assert.False(t, a.sessionOrgExemptPath(r), "and is never exempt")
+	r = httptest.NewRequest(http.MethodGet, "/%61ssets/x", nil)
+	assert.False(t, a.sessionOrgExemptPath(r), "any non-canonical escaping is never exempt")
+	assert.True(t, a.SessionOrgJudgesAsWrite(r), "and is judged as a write")
+	r = httptest.NewRequest(http.MethodPost, "/%61uth/logout", nil)
+	assert.False(t, a.sessionOrgOwnRoute(r), "nor an own route")
+	r = httptest.NewRequest(http.MethodGet, "/a%20b", nil)
+	assert.False(t, a.SessionOrgJudgesAsWrite(r), "a canonically escaped path is matched normally")
 }
 
 func TestSessionOrg_AnOptionalReadWithoutAnOrganisationIsServedAnonymous(t *testing.T) {

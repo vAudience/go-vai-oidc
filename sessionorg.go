@@ -270,7 +270,7 @@ func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 	case http.MethodGet, http.MethodHead:
 		// HEAD is judged like GET: a router may serve HEAD with the GET
 		// handler, and an acting GET must not be reachable as an unjudged HEAD.
-		return hasEncodedSlash(r) || a.isActingGET(r.URL.Path)
+		return hasNonCanonicalPath(r) || a.isActingGET(r.URL.Path)
 	case http.MethodOptions:
 		return false
 	default:
@@ -282,12 +282,13 @@ func (a *Auth) isActingGET(path string) bool {
 	return matchesAnyRoute(path, a.cfg.SessionOrg.ActingGETs)
 }
 
-// hasEncodedSlash reports whether the request path carries an encoded "/"
-// ("%2F"). A router that matches on the escaped path then sees other segments
+// hasNonCanonicalPath reports whether the request path was sent in a form
+// other than its canonical escaping (r.URL.RawPath is set only then: "%2F",
+// "%61", …). A router that matches on the escaped form then sees another path
 // than the decoded r.URL.Path these patterns are matched against, so such a
-// request fails CLOSED: judged as a write, never exempt.
-func hasEncodedSlash(r *http.Request) bool {
-	return strings.Contains(strings.ToLower(r.URL.RawPath), "%2f")
+// request fails CLOSED: judged as a write, never exempt, never an own route.
+func hasNonCanonicalPath(r *http.Request) bool {
+	return r.URL.RawPath != ""
 }
 
 // matchesAnyRoute reports whether path matches one of the route patterns: an
@@ -474,7 +475,7 @@ func headerHasToken(v, token string) bool {
 // and never the context user, so they are never judged (sign-out must work
 // for a session that still has to choose).
 func (a *Auth) sessionOrgOwnRoute(r *http.Request) bool {
-	if !a.cfg.SessionOrg.Enabled || hasEncodedSlash(r) {
+	if !a.cfg.SessionOrg.Enabled || hasNonCanonicalPath(r) {
 		return false
 	}
 	if mount, ok := strings.CutSuffix(a.cfg.LoginPath, pathLogin); ok {
@@ -491,7 +492,7 @@ func (a *Auth) sessionOrgOwnRoute(r *http.Request) bool {
 // neither freshness nor the header is judged there. ⛔ An org-less covered
 // session is still never put on the context (see exemptVerdict).
 func (a *Auth) sessionOrgExemptPath(r *http.Request) bool {
-	if !a.cfg.SessionOrg.Enabled || hasEncodedSlash(r) {
+	if !a.cfg.SessionOrg.Enabled || hasNonCanonicalPath(r) {
 		return false
 	}
 	return matchesAnyRoute(r.URL.Path, a.cfg.SessionOrg.ExemptPaths)
