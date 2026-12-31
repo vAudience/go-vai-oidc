@@ -665,6 +665,25 @@ func TestSessionOrg_CleanedPathsFailClosed(t *testing.T) {
 	assert.False(t, a.sessionOrgExemptPath(r), "a path the router cleans is never exempt")
 }
 
+// A page is commonly opened as "/app/". It cannot state an organisation, so judging it as a write refused every load.
+func TestSessionOrg_APageLoadWithATrailingSlashIsARead(t *testing.T) {
+	b := &soBackend{chosen: soOrgA}
+	a := newSOAuth(t, b, nil)
+	for _, m := range []string{http.MethodGet, http.MethodHead} {
+		rec, got := serveSO(t, a, coveredSession(0), m, "/app/", "")
+		assert.True(t, got.ran, m)
+		assert.Equal(t, http.StatusOK, rec.Code, m)
+	}
+	for _, p := range []string{soActingGET + "/", "/exports/", "/exports/7/", "/app//", "//app/", "/a/../app/", "//"} {
+		r := httptest.NewRequest(http.MethodGet, "/", nil)
+		r.URL.Path = p
+		assert.True(t, a.SessionOrgJudgesAsWrite(r), "still judged as a write: %s", p)
+	}
+	escaped := httptest.NewRequest(http.MethodGet, "/a%2Fpp/", nil)
+	assert.True(t, a.SessionOrgJudgesAsWrite(escaped), "an escaped form is not only a trailing slash")
+	assert.True(t, a.SessionOrgJudgesAsWrite(httptest.NewRequest(http.MethodPost, "/app/", nil)))
+}
+
 func TestSessionOrg_EveryWebSocketUpgradeIsAWrite(t *testing.T) {
 	b := &soBackend{chosen: soOrgA}
 	a := newSOAuth(t, b, nil)

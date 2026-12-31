@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.44.1 — 2026-12-31
+
+**Fixed: a page opened with a trailing slash (`/app/`) was refused in a covered session.** The rule that judges an
+unusual path as a write also took the slash at the end for unusual. A page load cannot name an organisation, so every
+load of such an address answered 409 `ORG_CHANGED`. A GET or HEAD whose path differs from its canonical form by one
+trailing slash only is now judged by the path without it: a page is a read, and a route in `ActingGETs` is still a
+write. Every other unusual form (`//`, `/../`, an escaped slash) is judged as a write, as before. Only applications
+with `SessionOrg.Enabled` are affected; nothing to change when adopting.
+
 ## v0.44.0 — 2026-12-31
 
 **One sign-in, one organisation (`Config.SessionOrg`).** Opt-in, off by default. With the option off, nothing changes.

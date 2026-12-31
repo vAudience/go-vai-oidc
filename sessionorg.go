@@ -285,6 +285,11 @@ func (a *Auth) SessionOrgJudgesAsWrite(r *http.Request) bool {
 	case http.MethodGet, http.MethodHead:
 		// HEAD is judged like GET: a router may serve HEAD with the GET
 		// handler, and an acting GET must not be reachable as an unjudged HEAD.
+		if p, ok := onlyTrailingSlash(r); ok {
+			// "/app/" is how a page is commonly opened, and a page load cannot
+			// state an organisation: judged as what it is without the slash.
+			return a.isActingGET(p) || a.isActingGET(r.URL.Path)
+		}
 		return hasNonCanonicalPath(r) || a.isActingGET(r.URL.Path)
 	case http.MethodOptions:
 		return false
@@ -307,6 +312,17 @@ func (a *Auth) isActingGET(path string) bool {
 // a trailing slash): path.Clean(p) != p is non-canonical too.
 func hasNonCanonicalPath(r *http.Request) bool {
 	return r.URL.RawPath != "" || path.Clean(r.URL.Path) != r.URL.Path
+}
+
+// onlyTrailingSlash returns the path without its trailing slash when that one
+// slash is ALL that separates the path from its canonical form. "//", "/x//",
+// "/a/../b/" and an escaped form (RawPath) are not that.
+func onlyTrailingSlash(r *http.Request) (string, bool) {
+	p, had := strings.CutSuffix(r.URL.Path, "/")
+	if !had || p == "" || p == "/" || r.URL.RawPath != "" || path.Clean(p) != p {
+		return "", false
+	}
+	return p, true
 }
 
 // matchesAnyRoute reports whether path matches one of the route patterns: an
